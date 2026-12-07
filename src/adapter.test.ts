@@ -689,7 +689,8 @@ describe("API-backed methods", () => {
       new Response(JSON.stringify({ conversationId: CONV, messageId: "m1" }), { status: 200 }),
     );
     const threadId = await adapter.openDM("acc-1:+16505551234");
-    await adapter.postMessage(threadId, "Hi");
+    const result = await adapter.postMessage(threadId, "Hi");
+    expect(result.raw.conversationId).toBe(CONV);
     expect(sentBodyOf(vi.mocked(fetch).mock.calls[0])).toEqual({ accountId: "acc-1", to: "+16505551234", message: "Hi" });
   });
 
@@ -744,6 +745,14 @@ describe("API-backed methods", () => {
     expect(url).toContain("sort=sent-desc");
     expect(url).not.toContain("accountId");
     expect(url).toContain("cursor=db%3Aabc_1");
+  });
+
+  it("fetchMessages caps limit at the v2 maximum of 100", async () => {
+    const spy = vi.spyOn(globalThis, "fetch").mockResolvedValueOnce(
+      new Response(JSON.stringify({ data: [], pagination: { hasMore: false, nextCursor: null } }), { status: 200 }),
+    );
+    await adapter.fetchMessages(THREAD, { limit: 500 });
+    expect(String(spy.mock.calls[0][0])).toContain("limit=100");
   });
 
   it("fetchMessages direction:forward maps to sort=sent-asc", async () => {

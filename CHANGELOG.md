@@ -14,8 +14,8 @@ The adapter now uses the [Zernio API v2](https://zernio.com/openapi-v2.json) (`h
   - `fetchMessages(conversationId, { limit, cursor, sort })` takes `sort: "sent-asc" | "sent-desc"` (was `sortOrder: "asc" | "desc"`) and returns `{ data, pagination, sortApplied }` (was `{ messages, ... }`).
   - `fetchConversation` returns the conversation itself (v2 has no `data` wrapper).
   - `createConversation` is removed: call `sendMessage({ accountId, to, ... })`. The types `ZernioCreateConversationBody` and `ZernioCreateConversationData` are removed.
-- `ZernioSendMessageBody.isVoiceNote` is now `voiceNote`, the v2 field name.
-- A thread opened with `openDM("{accountId}:{recipient}")` now sends with v2 `accountId` and `to`, so the recipient must be what v2 accepts in `to`: a phone number in international format, an email address, a Slack member id or an X user id.
+- `ZernioSendMessageBody.isVoiceNote` is now `voiceNote`, the v2 field name, and `attachmentType` no longer takes `"sticker"` (v2 refuses it there).
+- A thread opened with `openDM("{accountId}:{recipient}")` now sends every post with v2 `accountId` and `to`, so the recipient must be what v2 accepts in `to`: a phone number in international format, an email address, a Slack member id or an X user id. Telegram, Instagram, Facebook and Bluesky recipients are refused (v2 does not start conversations there), and outside WhatsApp such a post carries text only (SMS also media). Stored `openDM` threads on those platforms stop working; use the conversation id instead.
 - Message ids from `fetchMessages` are the platform message ids that v2 returns in `id`; edits, deletes and reactions take the same id.
 
 ### Added

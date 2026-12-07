@@ -56,6 +56,8 @@ const THREAD_PREFIX = "zernio";
 
 const ZERNIO_CONVERSATION_ID = /^[a-f0-9]{24}$/i;
 
+const MAX_MESSAGES_PAGE = 100;
+
 function sendTargetOf({ accountId, conversationId }: ZernioThreadId): ZernioSendTarget {
   return ZERNIO_CONVERSATION_ID.test(conversationId) ? { conversationId } : { accountId, to: conversationId };
 }
@@ -436,6 +438,7 @@ export class ZernioAdapter implements Adapter<ZernioThreadId, ZernioRawMessage> 
 
     const result = await this.api.sendMessage(body);
     const messageId = result.messageId ?? "";
+    const sentConversationId = result.conversationId ?? conversationId;
 
     // Send additional file attachments as separate messages (one per request)
     for (let i = 1; i < files.length; i++) {
@@ -458,7 +461,7 @@ export class ZernioAdapter implements Adapter<ZernioThreadId, ZernioRawMessage> 
       threadId,
       raw: {
         id: messageId,
-        conversationId,
+        conversationId: sentConversationId,
         platform: "",
         platformMessageId: "",
         direction: "outgoing",
@@ -647,7 +650,7 @@ export class ZernioAdapter implements Adapter<ZernioThreadId, ZernioRawMessage> 
     const sort = direction === "forward" ? "sent-asc" : "sent-desc";
 
     const response = await this.api.fetchMessages(conversationId, {
-      limit: options?.limit,
+      limit: options?.limit === undefined ? undefined : Math.min(options.limit, MAX_MESSAGES_PAGE),
       cursor: options?.cursor,
       sort,
     });
@@ -758,7 +761,7 @@ export class ZernioAdapter implements Adapter<ZernioThreadId, ZernioRawMessage> 
       for await (const chunk of textStream) full += chunkToText(chunk);
       const result = await this.api.sendMessage({ ...target, message: full || "..." });
       const messageId = result.messageId ?? "";
-      return this.buildOutgoingRaw(messageId, threadId, conversationId, full);
+      return this.buildOutgoingRaw(messageId, threadId, result.conversationId ?? conversationId, full);
     }
 
     // Editable platform (Telegram): post-then-edit as chunks arrive (throttled).
@@ -794,7 +797,7 @@ export class ZernioAdapter implements Adapter<ZernioThreadId, ZernioRawMessage> 
       // The last successful edit / initial post remains the final state.
     }
 
-    return this.buildOutgoingRaw(messageId, threadId, conversationId, buffer);
+    return this.buildOutgoingRaw(messageId, threadId, result.conversationId ?? conversationId, buffer);
   }
 
   /**

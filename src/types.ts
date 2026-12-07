@@ -239,7 +239,7 @@ export interface ZernioSentMessage {
 export interface ZernioMessageContent {
   message?: string;
   attachmentUrl?: string;
-  attachmentType?: "image" | "video" | "audio" | "file" | "sticker";
+  attachmentType?: "image" | "video" | "audio" | "file";
   quickReplies?: Array<{ type: string; payload: string; title?: string }>;
   buttons?: Array<{
     type: string;

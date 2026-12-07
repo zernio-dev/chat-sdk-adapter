@@ -55,7 +55,7 @@ Since 1.0.0 the adapter talks to the [Zernio API v2](https://zernio.com/openapi-
 | Adapter / client call | v1 route (0.x) | v2 operation |
 |---|---|---|
 | `postMessage`, `stream`, `sendMessage` and the WhatsApp helpers | `POST /v1/inbox/conversations/{id}/messages` | `POST /messages` (`sendMessage`) |
-| `openConversation`, first `post()` on an `openDM` thread | `POST /v1/inbox/conversations` | `POST /messages` with `accountId` and `to` |
+| `openConversation`, every `post()` on an `openDM` thread | `POST /v1/inbox/conversations` | `POST /messages` with `accountId` and `to` |
 | `editMessage` | `PATCH /v1/inbox/conversations/{id}/messages/{messageId}` | `PATCH /conversations/{id}/messages/{messageId}` |
 | `deleteMessage` | `DELETE /v1/inbox/conversations/{id}/messages/{messageId}` | `DELETE /conversations/{id}/messages/{messageId}` |
 | `fetchMessages` | `GET /v1/inbox/conversations/{id}/messages` | `GET /conversations/{id}/messages` |
@@ -67,7 +67,7 @@ Since 1.0.0 the adapter talks to the [Zernio API v2](https://zernio.com/openapi-
 
 File uploads stay on v1: `uploadMedia` still posts the file as multipart to `https://zernio.com/api/v1/media/upload-direct`, because v2 has no multipart upload operation yet.
 
-Upgrading from 0.x: see [CHANGELOG.md](CHANGELOG.md). Thread ids keep the `zernio:{accountId}:{conversationId}` format, so stored threads keep working.
+Upgrading from 0.x: see [CHANGELOG.md](CHANGELOG.md). Thread ids keep the `zernio:{accountId}:{conversationId}` format, so stored conversation threads keep working. Stored `openDM` threads keep working only on platforms where v2 can start a conversation (see [Opening Conversations](#opening-conversations)).
 
 ## Configuration
 
@@ -293,14 +293,14 @@ bot.onNewMessage(/.*/, async (thread, message) => {
 
 Start a chat with someone who hasn't messaged you yet.
 
-`openDM(userId)` is the standard Chat SDK method. Because one Zernio account = one channel, namespace the recipient as `"{accountId}:{recipient}"`. The recipient is what v2 accepts in `to`: a phone number in international format (WhatsApp, SMS, RCS, iMessage), an email address, a Slack member id or an X user id. It's resolution-only (no network call), and every `post()` on that thread sends with `accountId` and `to`:
+`openDM(userId)` is the standard Chat SDK method. Because one Zernio account = one channel, namespace the recipient as `"{accountId}:{recipient}"`. The recipient is what v2 accepts in `to`: a phone number in international format (WhatsApp, SMS, RCS, iMessage), an email address, a Slack member id or an X user id. It's resolution-only (no network call), and every `post()` on that thread sends with `accountId` and `to`. v2 starts conversations only on WhatsApp, SMS, RCS, iMessage, X, Slack and email accounts (not Telegram, Instagram, Facebook or Bluesky handles), and outside WhatsApp a start takes text only (SMS also media, email also subject and cc), so post files and cards on the thread `openConversation` returns:
 
 ```typescript
 const thread = await bot.openDM("507f1f77bcf86cd799439011:16505551234");
 await thread.post("Hi!"); // WhatsApp: the first message must be a template (see below)
 ```
 
-For WhatsApp you must open with an approved template (the 24h-window rule). `openConversation` sends it and returns the thread id of the conversation in one step. Template `params` fill the body variables in order; for header or button variables, send `components` with `client.sendTemplate`:
+For WhatsApp you must open with an approved template (the 24h-window rule). `openConversation` sends it and returns the thread id of the conversation in one step. Template `params` fill the body variables in order; for header or button variables, send `components` yourself with `client.sendMessage({ accountId, to, template: { elements: [{ name, language, components }] } })`:
 
 ```typescript
 const threadId = await adapter.openConversation({
