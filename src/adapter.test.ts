@@ -684,14 +684,109 @@ describe("API-backed methods", () => {
     expect(sentBodyOf(vi.mocked(fetch).mock.calls[0])).toEqual({ conversationId: CONV, message: "Hello!" });
   });
 
-  it("postMessage on an openDM thread starts the conversation with accountId and to", async () => {
-    vi.spyOn(globalThis, "fetch").mockResolvedValueOnce(
-      new Response(JSON.stringify({ conversationId: CONV, messageId: "m1" }), { status: 200 }),
-    );
-    const threadId = await adapter.openDM("acc-1:+16505551234");
-    const result = await adapter.postMessage(threadId, "Hi");
-    expect(result.raw.conversationId).toBe(CONV);
-    expect(sentBodyOf(vi.mocked(fetch).mock.calls[0])).toEqual({ accountId: "acc-1", to: "+16505551234", message: "Hi" });
+  describe("openDM thread sends", () => {
+    function jsonResponse(body: unknown): Response {
+      return new Response(JSON.stringify(body), { status: 200 });
+    }
+
+    function mockAccountThenSend(platform: string) {
+      return vi.spyOn(globalThis, "fetch")
+        .mockResolvedValueOnce(jsonResponse({ id: "acc-1", platform }))
+        .mockResolvedValueOnce(jsonResponse({ conversationId: CONV, messageId: "m1" }));
+    }
+
+    const buttonCard = {
+      type: "card",
+      title: "Choose",
+      children: [{ type: "actions", children: [{ type: "button", id: "yes", label: "Yes", value: "yes" }] }],
+    };
+
+    it("starts a WhatsApp conversation with accountId and to, after reading the account platform", async () => {
+      const spy = mockAccountThenSend("whatsapp");
+      const threadId = await adapter.openDM("acc-1:+16505551234");
+      const result = await adapter.postMessage(threadId, "Hi");
+      expect(String(spy.mock.calls[0][0])).toBe("https://api.zernio.com/v2/accounts/acc-1");
+      expect(result.raw.conversationId).toBe(CONV);
+      expect(sentBodyOf(spy.mock.calls[1])).toEqual({ accountId: "acc-1", to: "+16505551234", message: "Hi" });
+    });
+
+    it("reads the account platform once per account", async () => {
+      const spy = mockAccountThenSend("whatsapp")
+        .mockResolvedValueOnce(jsonResponse({ conversationId: CONV, messageId: "m2" }));
+      const threadId = await adapter.openDM("acc-1:+16505551234");
+      await adapter.postMessage(threadId, "Hi");
+      await adapter.postMessage(threadId, "Again");
+      expect(spy).toHaveBeenCalledTimes(3);
+    });
+
+    it("keeps card buttons on WhatsApp", async () => {
+      const spy = mockAccountThenSend("whatsapp");
+      await adapter.postMessage("zernio:acc-1:+16505551234", { card: buttonCard } as never);
+      expect(sentBodyOf(spy.mock.calls[1]).buttons).toBeDefined();
+    });
+
+    it("starts a Bluesky conversation with toUsername", async () => {
+      const spy = mockAccountThenSend("bluesky");
+      await adapter.postMessage("zernio:acc-1:ana.bsky.social", "Hi");
+      expect(sentBodyOf(spy.mock.calls[1])).toEqual({ accountId: "acc-1", toUsername: "ana.bsky.social", message: "Hi" });
+    });
+
+    it("sends an X user id in to and an X username in toUsername", async () => {
+      const spy = mockAccountThenSend("twitter")
+        .mockResolvedValueOnce(jsonResponse({ conversationId: CONV, messageId: "m2" }));
+      await adapter.postMessage("zernio:acc-1:1234567890", "Hi");
+      await adapter.postMessage("zernio:acc-1:@ana", "Hi");
+      expect(sentBodyOf(spy.mock.calls[1])).toMatchObject({ to: "1234567890" });
+      expect(sentBodyOf(spy.mock.calls[2])).toMatchObject({ toUsername: "@ana" });
+    });
+
+    it("sends SMS files as mediaUrls from the v1 upload, without attachmentUrl", async () => {
+      const spy = vi.spyOn(globalThis, "fetch")
+        .mockResolvedValueOnce(jsonResponse({ id: "acc-1", platform: "sms" }))
+        .mockResolvedValueOnce(jsonResponse({ url: "https://cdn.example/a.png" }))
+        .mockResolvedValueOnce(jsonResponse({ url: "https://cdn.example/b.png" }))
+        .mockResolvedValueOnce(jsonResponse({ conversationId: CONV, messageId: "m1" }));
+      const files = [
+        { data: Buffer.from("a"), mimeType: "image/png", filename: "a.png" },
+        { data: Buffer.from("b"), mimeType: "image/png", filename: "b.png" },
+      ];
+      const result = await adapter.postMessage("zernio:acc-1:+16505551234", { markdown: "Look", files } as never);
+      expect(spy).toHaveBeenCalledTimes(4);
+      expect(String(spy.mock.calls[1][0])).toBe("https://zernio.com/api/v1/media/upload-direct");
+      const body = sentBodyOf(spy.mock.calls[3]);
+      expect(body).toMatchObject({
+        accountId: "acc-1",
+        to: "+16505551234",
+        mediaUrls: ["https://cdn.example/a.png", "https://cdn.example/b.png"],
+      });
+      expect(String(body.message)).toContain("Look");
+      expect(body.attachmentUrl).toBeUndefined();
+      expect(result.raw.conversationId).toBe(CONV);
+    });
+
+    it("refuses card buttons on SMS before sending, naming the field", async () => {
+      const spy = mockAccountThenSend("sms");
+      await expect(
+        adapter.postMessage("zernio:acc-1:+16505551234", { card: buttonCard } as never),
+      ).rejects.toThrow(/buttons cannot be sent on a sms openDM thread/);
+      expect(spy).toHaveBeenCalledTimes(1);
+    });
+
+    it("refuses a file on an X openDM thread before uploading, naming attachmentUrl", async () => {
+      const spy = mockAccountThenSend("twitter");
+      const files = [{ data: Buffer.from("a"), mimeType: "image/png", filename: "a.png" }];
+      const error = await adapter.postMessage("zernio:acc-1:1234567890", { markdown: "Look", files } as never)
+        .catch((err: unknown) => err);
+      expect(error).toBeInstanceOf(ValidationError);
+      expect((error as Error).message).toContain("attachmentUrl cannot be sent on a twitter openDM thread");
+      expect(spy).toHaveBeenCalledTimes(1);
+    });
+
+    it("refuses a platform where v2 cannot start a conversation", async () => {
+      const spy = mockAccountThenSend("instagram");
+      await expect(adapter.postMessage("zernio:acc-1:178414", "Hi")).rejects.toThrow(ValidationError);
+      expect(spy).toHaveBeenCalledTimes(1);
+    });
   });
 
   it("editMessage sends text field (not message) to API", async () => {
@@ -753,6 +848,14 @@ describe("API-backed methods", () => {
     );
     await adapter.fetchMessages(THREAD, { limit: 500 });
     expect(String(spy.mock.calls[0][0])).toContain("limit=100");
+  });
+
+  it("fetchMessages sends a limit below 1 as 1", async () => {
+    const spy = vi.spyOn(globalThis, "fetch").mockResolvedValueOnce(
+      new Response(JSON.stringify({ data: [], pagination: { hasMore: false, nextCursor: null } }), { status: 200 }),
+    );
+    await adapter.fetchMessages(THREAD, { limit: 0 });
+    expect(String(spy.mock.calls[0][0])).toContain("limit=1");
   });
 
   it("fetchMessages direction:forward maps to sort=sent-asc", async () => {

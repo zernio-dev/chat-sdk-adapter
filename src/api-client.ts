@@ -17,6 +17,7 @@ import type {
   WhatsAppContact,
   WhatsAppTemplate,
 } from "./types.js";
+import { ValidationError } from "@chat-adapter/shared";
 import { PACKAGE_VERSION } from "./version.js";
 
 const ADAPTER_NAME = "zernio";
@@ -67,6 +68,19 @@ export class ZernioApiClient {
   constructor(apiKey: string, baseUrl: string = DEFAULT_API_BASE_URL) {
     this.apiKey = apiKey;
     this.baseUrl = baseUrl.replace(/\/$/, "");
+    if (!this.baseUrl.endsWith("/v2")) {
+      throw new ValidationError(
+        ADAPTER_NAME,
+        `baseUrl must be the Zernio API v2 base URL, ending in /v2 (default ${DEFAULT_API_BASE_URL}). Got "${baseUrl}": drop a 0.x override such as ZERNIO_API_BASE_URL=https://zernio.com/api.`,
+      );
+    }
+  }
+
+  async getAccount(accountId: string): Promise<{ id: string; platform: string }> {
+    return this.request<{ id: string; platform: string }>({
+      method: "GET",
+      path: `/accounts/${encodeURIComponent(accountId)}`,
+    });
   }
 
   async sendMessage(body: ZernioSendMessageBody): Promise<ZernioSentMessage> {

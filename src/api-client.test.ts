@@ -5,6 +5,7 @@ import {
   ResourceNotFoundError,
   AdapterRateLimitError,
   NetworkError,
+  ValidationError,
 } from "@chat-adapter/shared";
 import { DEFAULT_API_BASE_URL, ZernioApiClient } from "./api-client.js";
 import { PACKAGE_VERSION } from "./version.js";
@@ -44,6 +45,17 @@ describe("ZernioApiClient", () => {
     await new ZernioApiClient(apiKey).listConversations();
     expect(DEFAULT_API_BASE_URL).toBe("https://api.zernio.com/v2");
     expect(fetchCall()[0]).toBe("https://api.zernio.com/v2/conversations");
+  });
+
+  it("refuses a base URL that is not the v2 base", () => {
+    expect(() => new ZernioApiClient(apiKey, "https://zernio.com/api")).toThrow(ValidationError);
+    expect(() => new ZernioApiClient(apiKey, "https://zernio.com/api")).toThrow(/ending in \/v2/);
+  });
+
+  it("reads an account", async () => {
+    mockJson({ id: "acc-1", platform: "sms" });
+    await expect(client.getAccount("acc-1")).resolves.toEqual({ id: "acc-1", platform: "sms" });
+    expect(fetchCall()[0]).toBe(`${baseUrl}/accounts/acc-1`);
   });
 
   it("keeps PACKAGE_VERSION equal to the package.json version", () => {

@@ -55,7 +55,7 @@ Since 1.0.0 the adapter talks to the [Zernio API v2](https://zernio.com/openapi-
 | Adapter / client call | v1 route (0.x) | v2 operation |
 |---|---|---|
 | `postMessage`, `stream`, `sendMessage` and the WhatsApp helpers | `POST /v1/inbox/conversations/{id}/messages` | `POST /messages` (`sendMessage`) |
-| `openConversation`, every `post()` on an `openDM` thread | `POST /v1/inbox/conversations` | `POST /messages` with `accountId` and `to` |
+| `openConversation`, every `post()` on an `openDM` thread | `POST /v1/inbox/conversations` | `POST /messages` with `accountId` and `to` (or `toUsername`); an `openDM` thread first reads the platform with `GET /accounts/{accountId}` |
 | `editMessage` | `PATCH /v1/inbox/conversations/{id}/messages/{messageId}` | `PATCH /conversations/{id}/messages/{messageId}` |
 | `deleteMessage` | `DELETE /v1/inbox/conversations/{id}/messages/{messageId}` | `DELETE /conversations/{id}/messages/{messageId}` |
 | `fetchMessages` | `GET /v1/inbox/conversations/{id}/messages` | `GET /conversations/{id}/messages` |
@@ -65,7 +65,7 @@ Since 1.0.0 the adapter talks to the [Zernio API v2](https://zernio.com/openapi-
 | `addReaction` | `POST /v1/inbox/conversations/{id}/messages/{messageId}/reactions` | `POST /conversations/{id}/messages/{messageId}/reactions` |
 | `removeReaction` | `DELETE /v1/inbox/conversations/{id}/messages/{messageId}/reactions` | `DELETE /conversations/{id}/messages/{messageId}/reactions` |
 
-File uploads stay on v1: `uploadMedia` still posts the file as multipart to `https://zernio.com/api/v1/media/upload-direct`, because v2 has no multipart upload operation yet.
+File uploads stay on v1: `uploadMedia` still posts the file as multipart to `https://zernio.com/api/v1/media/upload-direct`, because v2 has no multipart upload operation yet. That URL ignores `baseUrl`. A `baseUrl` that does not end in `/v2` throws when the adapter is created.
 
 Upgrading from 0.x: see [CHANGELOG.md](CHANGELOG.md). Thread ids keep the `zernio:{accountId}:{conversationId}` format, so stored conversation threads keep working. Stored `openDM` threads keep working only on platforms where v2 can start a conversation (see [Opening Conversations](#opening-conversations)).
 
@@ -293,7 +293,14 @@ bot.onNewMessage(/.*/, async (thread, message) => {
 
 Start a chat with someone who hasn't messaged you yet.
 
-`openDM(userId)` is the standard Chat SDK method. Because one Zernio account = one channel, namespace the recipient as `"{accountId}:{recipient}"`. The recipient is what v2 accepts in `to`: a phone number in international format (WhatsApp, SMS, RCS, iMessage), an email address, a Slack member id or an X user id. It's resolution-only (no network call), and every `post()` on that thread sends with `accountId` and `to`. v2 starts conversations only on WhatsApp, SMS, RCS, iMessage, X, Slack and email accounts (not Telegram, Instagram, Facebook or Bluesky handles), and outside WhatsApp a start takes text only (SMS also media, email also subject and cc), so post files and cards on the thread `openConversation` returns:
+`openDM(userId)` is the standard Chat SDK method. Because one Zernio account = one channel, namespace the recipient as `"{accountId}:{recipient}"`. The recipient is a phone number in international format (WhatsApp, SMS, RCS, iMessage), an email address, a Slack member id, an X user id or username, or a Bluesky handle. `openDM` makes no network call. Every `post()` on that thread reads the account's platform once and starts (or reuses) the conversation with v2 `accountId` and `to` (`toUsername` for Bluesky and X usernames):
+
+- WhatsApp takes every field.
+- SMS takes text and up to 10 files, sent as `mediaUrls`.
+- RCS, iMessage, X, Bluesky, Slack and email take text only. A file, buttons, quick replies, a template or an interactive message throws a `ValidationError` naming the field, before anything is uploaded or sent.
+- Telegram, Instagram, Facebook, Reddit and the other platforms where v2 cannot start a conversation throw a `ValidationError`.
+
+To send files and cards outside WhatsApp and SMS, post on the thread `openConversation` returns, which carries the conversation id:
 
 ```typescript
 const thread = await bot.openDM("507f1f77bcf86cd799439011:16505551234");

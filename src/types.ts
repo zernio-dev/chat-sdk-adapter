@@ -224,7 +224,8 @@ export interface ZernioCommentWebhookPayload {
 
 export type ZernioSendTarget =
   | { conversationId: string }
-  | { accountId: string; to: string };
+  | { accountId: string; to: string }
+  | { accountId: string; toUsername: string };
 
 export type ZernioSendMessageBody = ZernioSendTarget & ZernioMessageContent;
 
@@ -239,7 +240,8 @@ export interface ZernioSentMessage {
 export interface ZernioMessageContent {
   message?: string;
   attachmentUrl?: string;
-  attachmentType?: "image" | "video" | "audio" | "file";
+  attachmentType?: "image" | "video" | "audio" | "file" | "sticker";
+  mediaUrls?: string[];
   quickReplies?: Array<{ type: string; payload: string; title?: string }>;
   buttons?: Array<{
     type: string;
