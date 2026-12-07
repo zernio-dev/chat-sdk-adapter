@@ -48,6 +48,27 @@ export async function POST(request: Request) {
 }
 ```
 
+## Zernio API v2
+
+Since 1.0.0 the adapter talks to the [Zernio API v2](https://zernio.com/openapi-v2.json) at `https://api.zernio.com/v2` and sends the `User-Agent` `chat-sdk-adapter/<version>`. Every send carries a fresh `Idempotency-Key`.
+
+| Adapter / client call | v1 route (0.x) | v2 operation |
+|---|---|---|
+| `postMessage`, `stream`, `sendMessage` and the WhatsApp helpers | `POST /v1/inbox/conversations/{id}/messages` | `POST /messages` (`sendMessage`) |
+| `openConversation`, every `post()` on an `openDM` thread | `POST /v1/inbox/conversations` | `POST /messages` with `accountId` and `to` (or `toUsername`); an `openDM` thread first reads the platform with `GET /accounts/{accountId}` |
+| `editMessage` | `PATCH /v1/inbox/conversations/{id}/messages/{messageId}` | `PATCH /conversations/{id}/messages/{messageId}` |
+| `deleteMessage` | `DELETE /v1/inbox/conversations/{id}/messages/{messageId}` | `DELETE /conversations/{id}/messages/{messageId}` |
+| `fetchMessages` | `GET /v1/inbox/conversations/{id}/messages` | `GET /conversations/{id}/messages` |
+| `fetchThread`, `fetchConversation` | `GET /v1/inbox/conversations/{id}` | `GET /conversations/{id}` |
+| `listConversations` | `GET /v1/inbox/conversations` | `GET /conversations` |
+| `startTyping`, `sendTyping` | `POST /v1/inbox/conversations/{id}/typing` | `POST /conversations/{id}/typing-indicators` |
+| `addReaction` | `POST /v1/inbox/conversations/{id}/messages/{messageId}/reactions` | `POST /conversations/{id}/messages/{messageId}/reactions` |
+| `removeReaction` | `DELETE /v1/inbox/conversations/{id}/messages/{messageId}/reactions` | `DELETE /conversations/{id}/messages/{messageId}/reactions` |
+
+File uploads stay on v1: `uploadMedia` still posts the file as multipart to `https://zernio.com/api/v1/media/upload-direct`, because v2 has no multipart upload operation yet. That URL ignores `baseUrl`. A `baseUrl` that does not end in `/v2` throws when the adapter is created.
+
+Upgrading from 0.x: see [CHANGELOG.md](CHANGELOG.md). Thread ids keep the `zernio:{accountId}:{conversationId}` format, so stored conversation threads keep working. Stored `openDM` threads keep working only on platforms where v2 can start a conversation (see [Opening Conversations](#opening-conversations)).
+
 ## Configuration
 
 ### Environment Variables
@@ -56,7 +77,7 @@ export async function POST(request: Request) {
 |----------|----------|-------------|
 | `ZERNIO_API_KEY` | Yes | Your Zernio API key for sending messages |
 | `ZERNIO_WEBHOOK_SECRET` | Recommended | HMAC-SHA256 secret for verifying inbound webhooks |
-| `ZERNIO_API_BASE_URL` | No | Override API base URL (default: `https://zernio.com/api`) |
+| `ZERNIO_API_BASE_URL` | No | Override the API v2 base URL (default: `https://api.zernio.com/v2`) |
 | `ZERNIO_BOT_NAME` | No | Bot display name (default: `"Zernio Bot"`) |
 
 ### Explicit Configuration
@@ -65,7 +86,7 @@ export async function POST(request: Request) {
 const adapter = createZernioAdapter({
   apiKey: "your-api-key",
   webhookSecret: "your-webhook-secret",
-  baseUrl: "https://zernio.com/api",
+  baseUrl: "https://api.zernio.com/v2",
   botName: "My Bot",
 });
 ```
@@ -217,34 +238,37 @@ WhatsApp-only message types that don't map to a Chat SDK card are sent through t
 ```typescript
 import { ZernioApiClient } from "@zernio/chat-sdk-adapter";
 
-const client = new ZernioApiClient(process.env.ZERNIO_API_KEY!, "https://zernio.com/api");
-const { accountId, conversationId } = adapter.decodeThreadId(threadId);
+const client = new ZernioApiClient(process.env.ZERNIO_API_KEY!);
+const { conversationId } = adapter.decodeThreadId(threadId);
 
 // Reply buttons / list / cta_url / flow / location-request / voice-call button
-await client.sendInteractive(conversationId, accountId, {
-  type: "cta_url",
-  body: { text: "View your order" },
-  action: { name: "cta_url", parameters: { display_text: "Open", url: "https://example.com/o/123" } },
+await client.sendInteractive({
+  conversationId,
+  interactive: {
+    type: "cta_url",
+    body: { text: "View your order" },
+    action: { name: "cta_url", parameters: { display_text: "Open", url: "https://example.com/o/123" } },
+  },
 });
 
 // Location pin
-await client.sendLocation(conversationId, accountId, {
+await client.sendLocation(conversationId, {
   latitude: 41.3874, longitude: 2.1686, name: "HQ", address: "Barcelona",
 });
 
 // Contact cards (vCard)
-await client.sendContacts(conversationId, accountId, [
+await client.sendContacts(conversationId, [
   { name: { formatted_name: "Ana Ruiz" }, phones: [{ phone: "+34600000000", type: "WORK" }] },
 ]);
 
 // Approved template (re-opens the 24h window)
-await client.sendTemplate(conversationId, accountId, { name: "order_update", language: "en_US" });
+await client.sendTemplate(conversationId, { name: "order_update", language: "en_US" });
 
 // Quote / reply to a specific message
-await client.reply(conversationId, accountId, "wamid.HBg...", "Thanks, on it!");
+await client.reply({ conversationId, replyTo: "wamid.HBg...", message: "Thanks, on it!" });
 ```
 
-`sendInteractive` accepts the full WhatsApp interactive union: `button`, `list`, `cta_url`, `flow`, `location_request_message`, and `voice_call`. Pass `{ replyTo }` as the 4th arg to quote a message.
+`sendInteractive` accepts the full WhatsApp interactive union: `button`, `list`, `cta_url`, `flow`, `location_request_message`, and `voice_call`. Pass `replyTo` to quote a message.
 
 ## Inbound Interactive Replies
 
@@ -269,14 +293,21 @@ bot.onNewMessage(/.*/, async (thread, message) => {
 
 Start a chat with someone who hasn't messaged you yet.
 
-`openDM(userId)` is the standard Chat SDK method. Because one Zernio account = one channel, namespace the recipient as `"{accountId}:{recipient}"` (a phone/E.164 for WhatsApp). It's resolution-only — no network call — and the first `post()` opens the thread:
+`openDM(userId)` is the standard Chat SDK method. Because one Zernio account = one channel, namespace the recipient as `"{accountId}:{recipient}"`. The recipient is a phone number in international format (WhatsApp, SMS, RCS, iMessage), an email address, a Slack member id, an X user id or username, or a Bluesky handle. `openDM` makes no network call. Every `post()` on that thread reads the account's platform once and starts (or reuses) the conversation with v2 `accountId` and `to` (`toUsername` for Bluesky and X usernames):
+
+- WhatsApp takes every field.
+- SMS takes text and up to 10 files, sent as `mediaUrls`.
+- RCS, iMessage, X, Bluesky, Slack and email take text only. A file, buttons, quick replies, a template or an interactive message throws a `ValidationError` naming the field, before anything is uploaded or sent.
+- Telegram, Instagram, Facebook, Reddit and the other platforms where v2 cannot start a conversation throw a `ValidationError`.
+
+To send files and cards outside WhatsApp and SMS, post on the thread `openConversation` returns, which carries the conversation id:
 
 ```typescript
 const thread = await bot.openDM("507f1f77bcf86cd799439011:16505551234");
 await thread.post("Hi!"); // WhatsApp: the first message must be a template (see below)
 ```
 
-For WhatsApp you must open with an approved template (the 24h-window rule). `openConversation` sends it and returns the thread id in one step:
+For WhatsApp you must open with an approved template (the 24h-window rule). `openConversation` sends it and returns the thread id of the conversation in one step. Template `params` fill the body variables in order; for header or button variables, send `components` yourself with `client.sendMessage({ accountId, to, template: { elements: [{ name, language, components }] } })`:
 
 ```typescript
 const threadId = await adapter.openConversation({
@@ -357,7 +388,7 @@ The adapter exports a standalone API client for direct Zernio API calls:
 ```typescript
 import { ZernioApiClient } from "@zernio/chat-sdk-adapter";
 
-const client = new ZernioApiClient("your-api-key", "https://zernio.com/api");
+const client = new ZernioApiClient("your-api-key");
 
 // List conversations
 const { data, pagination } = await client.listConversations({
@@ -366,27 +397,26 @@ const { data, pagination } = await client.listConversations({
   limit: 20,
 });
 
-// Fetch messages (optionally paginated: limit, opaque cursor, sortOrder)
-const messages = await client.fetchMessages(conversationId, accountId, {
+// Fetch messages (optionally paginated: limit up to 100, opaque cursor, sort)
+const { data: messages, pagination: page } = await client.fetchMessages(conversationId, {
   limit: 20,
-  sortOrder: "desc", // newest first; omit for oldest-first (default)
+  sort: "sent-desc", // newest first; omit for oldest-first (default)
 });
 
 // Send typing indicator
-await client.sendTyping(conversationId, accountId);
+await client.sendTyping(conversationId);
 
-// Add reaction
-await client.addReaction(conversationId, messageId, accountId, "👍");
+// Add reaction (messageId is the platform message id, as fetchMessages returns it in id)
+await client.addReaction({ conversationId, messageId, emoji: "👍" });
 
-// Upload media
-const { url } = await client.uploadMedia(fileBuffer, "image/jpeg");
+// Upload media (still on v1 multipart)
+const { url, attachmentType } = await client.uploadMedia(fileBuffer, "image/jpeg");
 
-// Cold-start a conversation from a recipient (WhatsApp needs a template)
-const convo = await client.createConversation({
+// Send, or start a conversation from a recipient (WhatsApp needs a template)
+const sent = await client.sendMessage({
   accountId,
-  participantId: "16505551234",
-  templateName: "welcome",
-  templateLanguage: "en_US",
+  to: "+16505551234",
+  template: { elements: [{ name: "welcome", language: "en_US" }] },
 });
 
 // WhatsApp rich sends: sendInteractive, sendLocation, sendContacts,
@@ -413,7 +443,7 @@ The adapter maps Zernio API errors to standard chat-sdk error classes:
 | 403 | `PermissionError` | Read-only key, missing addon, etc. |
 | 404 | `ResourceNotFoundError` | Conversation or message not found |
 | 429 | `AdapterRateLimitError` | Rate limit hit (includes `retryAfter`) |
-| 5xx | `NetworkError` | Server error |
+| other 4xx, 5xx | `NetworkError` | The message carries the v2 `error.code` and `error.message` |
 
 ## License
 

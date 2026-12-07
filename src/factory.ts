@@ -7,13 +7,13 @@
  * Environment variables:
  * - ZERNIO_API_KEY: API key for Zernio REST API calls (required)
  * - ZERNIO_WEBHOOK_SECRET: HMAC-SHA256 secret for webhook verification (recommended)
- * - ZERNIO_API_BASE_URL: Override the API base URL (default: https://zernio.com/api)
  * - ZERNIO_BOT_NAME: Bot display name (default: "Zernio Bot")
  */
 
 import type { Logger } from "chat";
 import { ValidationError } from "@chat-adapter/shared";
 import { ZernioAdapter } from "./adapter.js";
+import { DEFAULT_API_BASE_URL } from "./api-client.js";
 import type { ZernioConfig } from "./types.js";
 
 /**
@@ -53,7 +53,7 @@ export function createZernioAdapter(
   return new ZernioAdapter({
     apiKey,
     webhookSecret: config?.webhookSecret ?? process.env.ZERNIO_WEBHOOK_SECRET,
-    baseUrl: config?.baseUrl ?? process.env.ZERNIO_API_BASE_URL ?? "https://zernio.com/api",
+    baseUrl: config?.baseUrl ?? process.env.ZERNIO_API_BASE_URL ?? DEFAULT_API_BASE_URL,
     botName: config?.botName ?? process.env.ZERNIO_BOT_NAME ?? "Zernio Bot",
     logger: config?.logger,
   });

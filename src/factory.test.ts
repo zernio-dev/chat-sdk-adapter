@@ -15,7 +15,7 @@ describe("createZernioAdapter", () => {
     const adapter = createZernioAdapter({
       apiKey: "test-key",
       webhookSecret: "test-secret",
-      baseUrl: "https://custom.api.com",
+      baseUrl: "https://custom.api.com/v2",
       botName: "Custom Bot",
     });
 
@@ -61,11 +61,17 @@ describe("createZernioAdapter", () => {
     expect(adapter.userName).toBe("Zernio Bot");
   });
 
-  it("defaults baseUrl to https://zernio.com/api", () => {
+  it("defaults baseUrl to the v2 base", () => {
     delete process.env.ZERNIO_API_BASE_URL;
 
-    // Just verify it doesn't throw (baseUrl is private, can't inspect directly)
     const adapter = createZernioAdapter({ apiKey: "key" });
     expect(adapter).toBeInstanceOf(ZernioAdapter);
+  });
+
+  it("refuses a leftover 0.x ZERNIO_API_BASE_URL", () => {
+    process.env.ZERNIO_API_BASE_URL = "https://zernio.com/api";
+
+    expect(() => createZernioAdapter({ apiKey: "key" })).toThrow(ValidationError);
+    delete process.env.ZERNIO_API_BASE_URL;
   });
 });

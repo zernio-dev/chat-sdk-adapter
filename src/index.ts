@@ -27,7 +27,7 @@ export { createZernioAdapter } from "./factory.js";
 // ─── Utilities ──────────────────────────────────────────────────────────────
 
 export { ZernioFormatConverter } from "./format-converter.js";
-export { ZernioApiClient } from "./api-client.js";
+export { ZernioApiClient, DEFAULT_API_BASE_URL } from "./api-client.js";
 export { mapCardToZernioMessage } from "./card-mapper.js";
 export { verifyWebhookSignature, extractWebhookHeaders } from "./webhook.js";
 
@@ -48,8 +48,9 @@ export type {
   ZernioConversation,
   ZernioMessageListResponse,
   ZernioConversationListResponse,
-  ZernioCreateConversationBody,
-  ZernioCreateConversationData,
+  ZernioSendTarget,
+  ZernioSentMessage,
+  ZernioMessageContent,
   ZernioCommentWebhookPayload,
   ZernioCommentAuthor,
   ZernioWebhookComment,

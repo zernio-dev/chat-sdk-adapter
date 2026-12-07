@@ -33,23 +33,36 @@ import {
   extractFiles,
   cardToFallbackText,
 } from "@chat-adapter/shared";
-import { ZernioApiClient } from "./api-client.js";
+import { DEFAULT_API_BASE_URL, ZernioApiClient } from "./api-client.js";
 import { ZernioFormatConverter } from "./format-converter.js";
 import { mapCardToZernioMessage } from "./card-mapper.js";
+import { assertRecipientSendFields, recipientTargetOf, sendsFilesAsMediaUrls } from "./recipient-send.js";
 import { verifyWebhookSignature, extractWebhookHeaders } from "./webhook.js";
 import type {
   ZernioAttachment,
   ZernioConfig,
   ZernioRawMessage,
   ZernioRestMessage,
+  ZernioSendMessageBody,
+  ZernioSendTarget,
   ZernioThreadId,
   ZernioWebhookPayload,
   ZernioCommentWebhookPayload,
   ZernioReactionWebhookPayload,
+  WhatsAppTemplate,
 } from "./types.js";
 
 /** Prefix used in all Zernio thread IDs. */
 const THREAD_PREFIX = "zernio";
+
+const ZERNIO_CONVERSATION_ID = /^[a-f0-9]{24}$/i;
+
+const MAX_MESSAGES_PAGE = 100;
+
+function whatsAppTemplateOf({ name, language, params }: { name: string; language: string; params?: string[] }): WhatsAppTemplate {
+  if (!params?.length) return { name, language };
+  return { name, language, components: [{ type: "body", parameters: params.map((text) => ({ type: "text", text })) }] };
+}
 
 export class ZernioAdapter implements Adapter<ZernioThreadId, ZernioRawMessage> {
   readonly name = "zernio";
@@ -64,6 +77,8 @@ export class ZernioAdapter implements Adapter<ZernioThreadId, ZernioRawMessage> 
 
   /** HTTP client for Zernio REST API calls. */
   private api: ZernioApiClient;
+
+  private readonly platformsByAccount = new Map<string, string>();
 
   /** Resolved configuration with defaults applied. */
   private config: {
@@ -80,7 +95,7 @@ export class ZernioAdapter implements Adapter<ZernioThreadId, ZernioRawMessage> 
     this.config = {
       apiKey: config.apiKey,
       webhookSecret: config.webhookSecret ?? "",
-      baseUrl: config.baseUrl ?? "https://zernio.com/api",
+      baseUrl: config.baseUrl ?? DEFAULT_API_BASE_URL,
       botName: config.botName ?? "Zernio Bot",
     };
     this.userName = this.config.botName;
@@ -384,14 +399,16 @@ export class ZernioAdapter implements Adapter<ZernioThreadId, ZernioRawMessage> 
     threadId: string,
     message: AdapterPostableMessage,
   ): Promise<RawMessage<ZernioRawMessage>> {
-    const { accountId, conversationId } = this.decodeThreadId(threadId);
+    const thread = this.decodeThreadId(threadId);
+    const { conversationId } = thread;
+    const { target, recipientPlatform } = await this.sendTargetOf(thread);
 
     // Extract card and file content from the message
     const card = extractCard(message);
     const files = extractFiles(message);
 
     // Build the send body based on message type
-    const body: Record<string, unknown> = { accountId };
+    const body: ZernioSendMessageBody = { ...target };
 
     if (card) {
       // Map card to native Zernio rich message format (buttons, templates, or a
@@ -406,44 +423,38 @@ export class ZernioAdapter implements Adapter<ZernioThreadId, ZernioRawMessage> 
       body.message = this.converter.renderPostable(message) || undefined;
     }
 
-    // Handle file uploads: try media upload endpoint, fall back to warning
+    if (recipientPlatform) {
+      assertRecipientSendFields({ platform: recipientPlatform, content: body, fileCount: files.length });
+    }
+
+    if (recipientPlatform && sendsFilesAsMediaUrls(recipientPlatform)) {
+      return this.postWithMediaUrls({ threadId, body, files });
+    }
+
     if (files.length > 0) {
       try {
         const uploaded = await this.api.uploadMedia(files[0].data, files[0].mimeType);
         body.attachmentUrl = uploaded.url;
-        body.attachmentType = files[0].mimeType?.startsWith("image/")
-          ? "image"
-          : files[0].mimeType?.startsWith("video/")
-            ? "video"
-            : files[0].mimeType?.startsWith("audio/")
-              ? "audio"
-              : "file";
+        body.attachmentType = uploaded.attachmentType;
       } catch {
         this.logger.warn(
-          "File upload failed. The /v1/media/upload endpoint may not be available yet. " +
-          "Use the ZernioApiClient directly with attachmentUrl for file sending.",
+          "File upload failed. Use the ZernioApiClient directly with attachmentUrl for file sending.",
         );
       }
     }
 
-    // Send the message
-    const result = await this.api.sendMessage(conversationId, body as any);
-    const messageId = (result.messageId as string) ?? (result.id as string) ?? "";
+    const result = await this.api.sendMessage(body);
+    const messageId = result.messageId ?? "";
+    const sentConversationId = result.conversationId ?? conversationId;
 
     // Send additional file attachments as separate messages (one per request)
     for (let i = 1; i < files.length; i++) {
       try {
         const uploaded = await this.api.uploadMedia(files[i].data, files[i].mimeType);
-        await this.api.sendMessage(conversationId, {
-          accountId,
+        await this.api.sendMessage({
+          ...target,
           attachmentUrl: uploaded.url,
-          attachmentType: files[i].mimeType?.startsWith("image/")
-            ? "image"
-            : files[i].mimeType?.startsWith("video/")
-              ? "video"
-              : files[i].mimeType?.startsWith("audio/")
-                ? "audio"
-                : "file",
+          attachmentType: uploaded.attachmentType,
         });
       } catch {
         // Skip failed uploads for additional attachments
@@ -457,7 +468,7 @@ export class ZernioAdapter implements Adapter<ZernioThreadId, ZernioRawMessage> 
       threadId,
       raw: {
         id: messageId,
-        conversationId,
+        conversationId: sentConversationId,
         platform: "",
         platformMessageId: "",
         direction: "outgoing",
@@ -468,6 +479,43 @@ export class ZernioAdapter implements Adapter<ZernioThreadId, ZernioRawMessage> 
         isRead: true,
       },
     };
+  }
+
+  private async sendTargetOf(thread: ZernioThreadId): Promise<{ target: ZernioSendTarget; recipientPlatform?: string }> {
+    const { accountId, conversationId } = thread;
+    if (ZERNIO_CONVERSATION_ID.test(conversationId)) return { target: { conversationId } };
+    const platform = await this.accountPlatformOf(accountId);
+    return { target: recipientTargetOf({ platform, accountId, recipient: conversationId }), recipientPlatform: platform };
+  }
+
+  private async accountPlatformOf(accountId: string): Promise<string> {
+    const known = this.platformsByAccount.get(accountId);
+    if (known) return known;
+    const { platform } = await this.api.getAccount(accountId);
+    this.platformsByAccount.set(accountId, platform);
+    return platform;
+  }
+
+  private async uploadedUrlsOf(files: ReturnType<typeof extractFiles>): Promise<string[]> {
+    const urls: string[] = [];
+    for (const file of files) {
+      try {
+        urls.push((await this.api.uploadMedia(file.data, file.mimeType)).url);
+      } catch {
+        this.logger.warn("File upload failed. Use the ZernioApiClient directly with mediaUrls for file sending.");
+      }
+    }
+    return urls;
+  }
+
+  private async postWithMediaUrls({ threadId, body, files }: {
+    threadId: string;
+    body: ZernioSendMessageBody;
+    files: ReturnType<typeof extractFiles>;
+  }): Promise<RawMessage<ZernioRawMessage>> {
+    const mediaUrls = await this.uploadedUrlsOf(files);
+    const result = await this.api.sendMessage({ ...body, ...(mediaUrls.length ? { mediaUrls } : {}) });
+    return this.buildOutgoingRaw({ messageId: result.messageId ?? "", threadId, conversationId: result.conversationId, text: body.message ?? "" });
   }
 
   /**
@@ -482,13 +530,10 @@ export class ZernioAdapter implements Adapter<ZernioThreadId, ZernioRawMessage> 
     messageId: string,
     message: AdapterPostableMessage,
   ): Promise<RawMessage<ZernioRawMessage>> {
-    const { accountId, conversationId } = this.decodeThreadId(threadId);
+    const { conversationId } = this.decodeThreadId(threadId);
     const text = this.converter.renderPostable(message);
 
-    await this.api.editMessage(conversationId, messageId, {
-      accountId,
-      text: text || undefined,
-    });
+    await this.api.editMessage({ conversationId, messageId, text: text || undefined });
 
     return {
       id: messageId,
@@ -515,24 +560,14 @@ export class ZernioAdapter implements Adapter<ZernioThreadId, ZernioRawMessage> 
    * Unsupported on: Facebook, Instagram, WhatsApp (API returns 400).
    */
   async deleteMessage(threadId: string, messageId: string): Promise<void> {
-    const { accountId, conversationId } = this.decodeThreadId(threadId);
-    await this.api.deleteMessage(conversationId, messageId, accountId);
+    const { conversationId } = this.decodeThreadId(threadId);
+    await this.api.deleteMessage(conversationId, messageId);
   }
 
   // ─── Opening conversations ────────────────────────────────────────────────
 
   /**
    * Open a direct-message thread with a recipient (Chat SDK `chat.openDM`).
-   *
-   * Because one Zernio account = one channel, the recipient must be namespaced
-   * with the account: pass `userId` as `"{accountId}:{recipient}"` (the
-   * recipient is a phone/E.164 for WhatsApp, or the platform user id otherwise).
-   *
-   * This is resolution-only and makes NO network call: the Zernio inbox send
-   * endpoint accepts the recipient handle directly as the conversation id, so we
-   * return the thread id deterministically and the FIRST `post()` opens the
-   * conversation. For WhatsApp that first message must be an approved template
-   * (24h-window rule) — use `openConversation()` to send it in one step.
    */
   async openDM(userId: string): Promise<string> {
     const sep = userId.indexOf(":");
@@ -555,24 +590,17 @@ export class ZernioAdapter implements Adapter<ZernioThreadId, ZernioRawMessage> 
    */
   async openConversation(params: {
     accountId: string;
-    /** Recipient: phone/E.164 for WhatsApp, platform user id otherwise. */
     to: string;
     /** Opening text (non-WhatsApp, or WhatsApp within the 24h window). */
     message?: string;
     /** WhatsApp approved template — required to open a WhatsApp conversation cold. */
     template?: { name: string; language: string; params?: string[] };
   }): Promise<string> {
-    const data = await this.api.createConversation({
+    const data = await this.api.sendMessage({
       accountId: params.accountId,
-      participantId: params.to,
+      to: params.to,
       ...(params.message ? { message: params.message } : {}),
-      ...(params.template
-        ? {
-            templateName: params.template.name,
-            templateLanguage: params.template.language,
-            ...(params.template.params ? { templateParams: params.template.params } : {}),
-          }
-        : {}),
+      ...(params.template ? { template: { elements: [whatsAppTemplateOf(params.template)] } } : {}),
     });
     return this.encodeThreadId({ accountId: params.accountId, conversationId: data.conversationId });
   }
@@ -589,13 +617,13 @@ export class ZernioAdapter implements Adapter<ZernioThreadId, ZernioRawMessage> 
     messageId: string,
     emoji: EmojiValue | string,
   ): Promise<void> {
-    const { accountId, conversationId } = this.decodeThreadId(threadId);
+    const { conversationId } = this.decodeThreadId(threadId);
     // Zernio's wire format is the unicode character. toGChat maps an EmojiValue
     // or normalized name ("thumbs_up") to unicode and passes through anything it
     // doesn't know (an already-unicode "👍"). Sending emoji.name made every
     // platform reject the reaction (issue #9).
     const emojiStr = defaultEmojiResolver.toGChat(emoji);
-    await this.api.addReaction(conversationId, messageId, accountId, emojiStr);
+    await this.api.addReaction({ conversationId, messageId, emoji: emojiStr });
   }
 
   /**
@@ -612,8 +640,8 @@ export class ZernioAdapter implements Adapter<ZernioThreadId, ZernioRawMessage> 
     messageId: string,
     _emoji: EmojiValue | string,
   ): Promise<void> {
-    const { accountId, conversationId } = this.decodeThreadId(threadId);
-    await this.api.removeReaction(conversationId, messageId, accountId);
+    const { conversationId } = this.decodeThreadId(threadId);
+    await this.api.removeReaction(conversationId, messageId);
   }
 
   // ─── Fetching ─────────────────────────────────────────────────────────────
@@ -636,7 +664,7 @@ export class ZernioAdapter implements Adapter<ZernioThreadId, ZernioRawMessage> 
       id: m.id,
       conversationId: m.conversationId ?? "",
       platform: m.platform ?? "",
-      platformMessageId: webhookShape.platformMessageId ?? m.id,
+      platformMessageId: m.id,
       direction: m.direction,
       text: webhookShape.text ?? m.message ?? null,
       attachments: Array.isArray(m.attachments)
@@ -656,37 +684,23 @@ export class ZernioAdapter implements Adapter<ZernioThreadId, ZernioRawMessage> 
     };
   }
 
-  /**
-   * Fetch messages for a conversation.
-   *
-   * chat-sdk semantics (FetchResult): messages come back oldest-first WITHIN the
-   * page, and `direction` selects which page:
-   *  - `backward` (default): the N most recent messages → Zernio `sortOrder=desc`,
-   *    then we reverse the page to chronological order. `nextCursor` walks older.
-   *  - `forward`: the N oldest (or next N after the cursor) → Zernio `sortOrder=asc`.
-   *
-   * `limit` and `cursor` are forwarded to the REST endpoint (previously dropped,
-   * so callers always got the oldest 100). `nextCursor` is wired from the
-   * endpoint's `pagination.nextCursor` (previously hardcoded `undefined`).
-   */
   async fetchMessages(
     threadId: string,
     options?: FetchOptions,
   ): Promise<FetchResult<ZernioRawMessage>> {
-    const { accountId, conversationId } = this.decodeThreadId(threadId);
+    const { conversationId } = this.decodeThreadId(threadId);
 
     const direction = options?.direction ?? "backward";
-    const sortOrder = direction === "forward" ? "asc" : "desc";
+    const sort = direction === "forward" ? "sent-asc" : "sent-desc";
 
-    const response = await this.api.fetchMessages(conversationId, accountId, {
-      limit: options?.limit,
+    const response = await this.api.fetchMessages(conversationId, {
+      limit: options?.limit === undefined ? undefined : Math.max(1, Math.min(options.limit, MAX_MESSAGES_PAGE)),
       cursor: options?.cursor,
-      sortOrder,
+      sort,
     });
 
-    const rawList = response.messages ?? [];
-    // `desc` returns newest-first; FetchResult wants oldest-first within the page.
-    const ordered = sortOrder === "desc" ? [...rawList].reverse() : rawList;
+    const rawList = response.data ?? [];
+    const ordered = (response.sortApplied ?? sort) === "sent-desc" ? [...rawList].reverse() : rawList;
     const messages = ordered.map((raw) => this.parseMessage(this.restToRawMessage(raw)));
 
     return {
@@ -701,7 +715,7 @@ export class ZernioAdapter implements Adapter<ZernioThreadId, ZernioRawMessage> 
    */
   async fetchThread(threadId: string): Promise<ThreadInfo> {
     const { accountId, conversationId } = this.decodeThreadId(threadId);
-    const conversation = await this.api.fetchConversation(conversationId, accountId);
+    const conversation = await this.api.fetchConversation(conversationId);
 
     return {
       id: threadId,
@@ -728,9 +742,9 @@ export class ZernioAdapter implements Adapter<ZernioThreadId, ZernioRawMessage> 
    * conversation). No-op on platforms without typing indicator support.
    */
   async startTyping(threadId: string, _status?: string): Promise<void> {
-    const { accountId, conversationId } = this.decodeThreadId(threadId);
+    const { conversationId } = this.decodeThreadId(threadId);
     try {
-      const sent = await this.api.sendTyping(conversationId, accountId);
+      const sent = await this.api.sendTyping(conversationId);
       if (!sent) {
         this.logger.debug(
           `Typing indicator not sent for conversation ${conversationId} (unsupported platform or platform call failed)`,
@@ -763,7 +777,9 @@ export class ZernioAdapter implements Adapter<ZernioThreadId, ZernioRawMessage> 
     textStream: AsyncIterable<string | import("chat").StreamChunk>,
     _options?: import("chat").StreamOptions,
   ): Promise<RawMessage<ZernioRawMessage>> {
-    const { accountId, conversationId } = this.decodeThreadId(threadId);
+    const thread = this.decodeThreadId(threadId);
+    const { conversationId } = thread;
+    const { target } = await this.sendTargetOf(thread);
 
     // Helper to extract text from a chunk (string or StreamChunk)
     const chunkToText = (chunk: string | import("chat").StreamChunk): string => {
@@ -787,12 +803,9 @@ export class ZernioAdapter implements Adapter<ZernioThreadId, ZernioRawMessage> 
     if (!supportsEditing) {
       let full = "";
       for await (const chunk of textStream) full += chunkToText(chunk);
-      const result = await this.api.sendMessage(conversationId, {
-        accountId,
-        message: full || "...",
-      });
-      const messageId = (result.messageId as string) ?? (result.id as string) ?? "";
-      return this.buildOutgoingRaw(messageId, threadId, conversationId, full);
+      const result = await this.api.sendMessage({ ...target, message: full || "..." });
+      const messageId = result.messageId ?? "";
+      return this.buildOutgoingRaw({ messageId, threadId, conversationId: result.conversationId ?? conversationId, text: full });
     }
 
     // Editable platform (Telegram): post-then-edit as chunks arrive (throttled).
@@ -801,11 +814,8 @@ export class ZernioAdapter implements Adapter<ZernioThreadId, ZernioRawMessage> 
     const first = await iterator.next();
     if (!first.done) buffer = chunkToText(first.value);
 
-    const result = await this.api.sendMessage(conversationId, {
-      accountId,
-      message: buffer || "...",
-    });
-    const messageId = (result.messageId as string) ?? (result.id as string) ?? "";
+    const result = await this.api.sendMessage({ ...target, message: buffer || "..." });
+    const messageId = result.messageId ?? "";
 
     // Stream remaining chunks via edit (throttled to avoid rate limits)
     let lastEditTime = 0;
@@ -816,10 +826,7 @@ export class ZernioAdapter implements Adapter<ZernioThreadId, ZernioRawMessage> 
       const now = Date.now();
       if (now - lastEditTime >= EDIT_INTERVAL_MS) {
         try {
-          await this.api.editMessage(conversationId, messageId, {
-            accountId,
-            text: buffer,
-          });
+          await this.api.editMessage({ conversationId, messageId, text: buffer });
           lastEditTime = now;
         } catch {
           // Edit failed mid-stream; keep collecting and try the final edit.
@@ -829,15 +836,12 @@ export class ZernioAdapter implements Adapter<ZernioThreadId, ZernioRawMessage> 
 
     // Final edit with the complete text.
     try {
-      await this.api.editMessage(conversationId, messageId, {
-        accountId,
-        text: buffer,
-      });
+      await this.api.editMessage({ conversationId, messageId, text: buffer });
     } catch {
       // The last successful edit / initial post remains the final state.
     }
 
-    return this.buildOutgoingRaw(messageId, threadId, conversationId, buffer);
+    return this.buildOutgoingRaw({ messageId, threadId, conversationId: result.conversationId ?? conversationId, text: buffer });
   }
 
   /**
@@ -845,12 +849,12 @@ export class ZernioAdapter implements Adapter<ZernioThreadId, ZernioRawMessage> 
    * The Zernio send API doesn't echo the full message object back, so we
    * reconstruct the minimal shape chat-sdk needs.
    */
-  private buildOutgoingRaw(
-    messageId: string,
-    threadId: string,
-    conversationId: string,
-    text: string,
-  ): RawMessage<ZernioRawMessage> {
+  private buildOutgoingRaw({ messageId, threadId, conversationId, text }: {
+    messageId: string;
+    threadId: string;
+    conversationId: string;
+    text: string;
+  }): RawMessage<ZernioRawMessage> {
     return {
       id: messageId,
       threadId,
