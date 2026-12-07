@@ -15,7 +15,6 @@ export interface ZernioConfig {
   /** HMAC-SHA256 secret for verifying inbound webhook signatures. Optional but strongly recommended. */
   webhookSecret?: string;
 
-  /** Base URL for the Zernio API. Defaults to "https://zernio.com/api". */
   baseUrl?: string;
 
   /** Display name for the bot in chat-sdk. Defaults to "Zernio Bot". */
@@ -27,7 +26,6 @@ export interface ZernioConfig {
 /**
  * Decoded thread ID components.
  * Thread IDs are encoded as "zernio:{accountId}:{conversationId}".
- * The accountId is required for every Zernio API call, so it must live in the thread ID.
  */
 export interface ZernioThreadId {
   /** Zernio social account ID (MongoDB ObjectId as hex string). */
@@ -224,9 +222,21 @@ export interface ZernioCommentWebhookPayload {
 
 // ─── API Request/Response Types ─────────────────────────────────────────────
 
-/** Body for POST /v1/inbox/conversations/{conversationId}/messages. */
-export interface ZernioSendMessageBody {
-  accountId: string;
+export type ZernioSendTarget =
+  | { conversationId: string }
+  | { accountId: string; to: string };
+
+export type ZernioSendMessageBody = ZernioSendTarget & ZernioMessageContent;
+
+export interface ZernioSentMessage {
+  conversationId: string;
+  platformConversationId?: string;
+  messageId?: string;
+  messageIds?: string[];
+  warnings?: unknown[];
+}
+
+export interface ZernioMessageContent {
   message?: string;
   attachmentUrl?: string;
   attachmentType?: "image" | "video" | "audio" | "file" | "sticker";
@@ -260,7 +270,7 @@ export interface ZernioSendMessageBody {
   /** WhatsApp contact cards (vCard). */
   contacts?: WhatsAppContact[];
   /** Send the attached audio as a WhatsApp voice note (PTT) rather than a file. */
-  isVoiceNote?: boolean;
+  voiceNote?: boolean;
   replyMarkup?: unknown;
   messagingType?: string;
   messageTag?: string;
@@ -416,50 +426,16 @@ export interface ZernioRestMessage {
   isRead?: boolean;
 }
 
-/** Response from GET /v1/inbox/conversations/{conversationId}/messages. */
 export interface ZernioMessageListResponse {
-  status: string;
-  messages: ZernioRestMessage[];
-  /** Present when the endpoint paginates. `nextCursor` is opaque (db:/live: prefixed). */
-  pagination?: { hasMore: boolean; nextCursor: string | null };
-  /** Order the endpoint actually applied (live-API platforms may ignore the request). */
-  sortOrderApplied?: "asc" | "desc";
-  lastUpdated: string;
+  data: ZernioRestMessage[];
+  pagination: { hasMore: boolean; nextCursor: string | null };
+  sortApplied?: "sent-asc" | "sent-desc";
 }
 
-/** Paginated response from GET /v1/inbox/conversations. */
 export interface ZernioConversationListResponse {
   data: ZernioConversation[];
   pagination: {
     hasMore: boolean;
     nextCursor: string | null;
   };
-}
-
-/**
- * Body for POST /v1/inbox/conversations — cold-start a conversation from a
- * recipient. WhatsApp requires an approved template (`templateName` +
- * `templateLanguage`) since you can't open outside the 24h window without one;
- * other platforms can open with a plain `message`.
- */
-export interface ZernioCreateConversationBody {
-  accountId: string;
-  /** Recipient handle: phone/E.164 for WhatsApp, platform user id otherwise. */
-  participantId?: string;
-  participantUsername?: string;
-  message?: string;
-  /** WhatsApp approved template name (required for WhatsApp cold-start). */
-  templateName?: string;
-  /** WhatsApp template language code (e.g. "en_US"). */
-  templateLanguage?: string;
-  /** Ordered template body variable values. */
-  templateParams?: string[];
-}
-
-/** Response data from POST /v1/inbox/conversations. */
-export interface ZernioCreateConversationData {
-  messageId: string;
-  conversationId: string;
-  participantId: string;
-  participantName: string;
 }

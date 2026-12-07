@@ -10,9 +10,16 @@ import type { ZernioRawMessage, ZernioWebhookPayload } from "./types.js";
 const TEST_CONFIG = {
   apiKey: "test-api-key",
   webhookSecret: "test-secret",
-  baseUrl: "https://zernio.com/api",
+  baseUrl: "https://api.zernio.com/v2",
   botName: "Test Bot",
 };
+
+const CONV = "6b16a074bfe62509a657da9f";
+const THREAD = `zernio:acc-1:${CONV}`;
+
+function sentBodyOf(call: unknown[]): Record<string, unknown> {
+  return JSON.parse(String((call[1] as RequestInit).body));
+}
 
 /** Creates a minimal valid ZernioRawMessage. */
 function makeRawMessage(overrides?: Partial<ZernioRawMessage>): ZernioRawMessage {
@@ -169,8 +176,8 @@ describe("openConversation", () => {
   it("cold-starts a WhatsApp conversation with a template and returns the thread id", async () => {
     vi.spyOn(globalThis, "fetch").mockResolvedValueOnce(
       new Response(
-        JSON.stringify({ success: true, data: { conversationId: "16505551234", messageId: "wamid.1", participantId: "16505551234", participantName: "16505551234" } }),
-        { status: 201 },
+        JSON.stringify({ conversationId: CONV, messageId: "wamid.1" }),
+        { status: 200 },
       ),
     );
     const threadId = await adapter.openConversation({
@@ -178,14 +185,18 @@ describe("openConversation", () => {
       to: "16505551234",
       template: { name: "welcome", language: "en_US", params: ["Ana"] },
     });
-    expect(threadId).toBe("zernio:acc-9:16505551234");
-    const body = JSON.parse((fetch as any).mock.calls[0][1].body);
-    expect(body).toMatchObject({
+    expect(threadId).toBe(`zernio:acc-9:${CONV}`);
+    expect(String(vi.mocked(fetch).mock.calls[0][0])).toBe("https://api.zernio.com/v2/messages");
+    expect(sentBodyOf(vi.mocked(fetch).mock.calls[0])).toEqual({
       accountId: "acc-9",
-      participantId: "16505551234",
-      templateName: "welcome",
-      templateLanguage: "en_US",
-      templateParams: ["Ana"],
+      to: "16505551234",
+      template: {
+        elements: [{
+          name: "welcome",
+          language: "en_US",
+          components: [{ type: "body", parameters: [{ type: "text", text: "Ana" }] }],
+        }],
+      },
     });
   });
 });
@@ -598,9 +609,9 @@ describe("API-backed methods", () => {
     vi.spyOn(globalThis, "fetch").mockResolvedValueOnce(
       new Response(JSON.stringify({ success: true }), { status: 200 }),
     );
-    await adapter.deleteMessage("zernio:acc-1:conv-2", "msg-3");
+    await adapter.deleteMessage(THREAD, "msg-3");
     expect(fetch).toHaveBeenCalledWith(
-      expect.stringContaining("/v1/inbox/conversations/conv-2/messages/msg-3"),
+      `https://api.zernio.com/v2/conversations/${CONV}/messages/msg-3`,
       expect.objectContaining({ method: "DELETE" }),
     );
   });
@@ -609,10 +620,8 @@ describe("API-backed methods", () => {
     vi.spyOn(globalThis, "fetch").mockResolvedValueOnce(
       new Response(JSON.stringify({ success: true }), { status: 200 }),
     );
-    await adapter.addReaction("zernio:acc-1:conv-2", "msg-3", "👍");
-    const body = JSON.parse((fetch as any).mock.calls[0][1].body);
-    expect(body.emoji).toBe("👍");
-    expect(body.accountId).toBe("acc-1");
+    await adapter.addReaction(THREAD, "msg-3", "👍");
+    expect(sentBodyOf(vi.mocked(fetch).mock.calls[0])).toEqual({ emoji: "👍" });
   });
 
   it("addReaction converts an EmojiValue to the unicode emoji, not its name (issue #9)", async () => {
@@ -623,7 +632,7 @@ describe("API-backed methods", () => {
     );
     const emojiValue = defaultEmojiResolver.fromGChat("👍");
     expect(emojiValue.name).toBe("thumbs_up");
-    await adapter.addReaction("zernio:acc-1:conv-2", "msg-3", emojiValue);
+    await adapter.addReaction(THREAD, "msg-3", emojiValue);
     const body = JSON.parse((fetch as any).mock.calls[0][1].body);
     expect(body.emoji).toBe("👍");
   });
@@ -632,59 +641,64 @@ describe("API-backed methods", () => {
     vi.spyOn(globalThis, "fetch").mockResolvedValueOnce(
       new Response(JSON.stringify({ success: true }), { status: 200 }),
     );
-    await adapter.removeReaction("zernio:acc-1:conv-2", "msg-3", "👍");
+    await adapter.removeReaction(THREAD, "msg-3", "👍");
     expect(fetch).toHaveBeenCalledWith(
-      expect.stringContaining("/v1/inbox/conversations/conv-2/messages/msg-3/reactions"),
+      `https://api.zernio.com/v2/conversations/${CONV}/messages/msg-3/reactions`,
       expect.objectContaining({ method: "DELETE" }),
     );
   });
 
   it("startTyping calls the API and does not throw", async () => {
     vi.spyOn(globalThis, "fetch").mockResolvedValueOnce(
-      new Response(JSON.stringify({ success: true }), { status: 200 }),
+      new Response(JSON.stringify({ conversationId: CONV, sent: true }), { status: 200 }),
     );
-    await expect(adapter.startTyping("zernio:acc-1:conv-2")).resolves.toBeUndefined();
+    await expect(adapter.startTyping(THREAD)).resolves.toBeUndefined();
     expect(mockLogger.debug).not.toHaveBeenCalled();
   });
 
   it("startTyping logs at debug level when the server reports the indicator was not sent", async () => {
     vi.spyOn(globalThis, "fetch").mockResolvedValueOnce(
-      new Response(JSON.stringify({ success: false }), { status: 200 }),
+      new Response(JSON.stringify({ conversationId: CONV, sent: false }), { status: 200 }),
     );
-    await expect(adapter.startTyping("zernio:acc-1:conv-2")).resolves.toBeUndefined();
+    await expect(adapter.startTyping(THREAD)).resolves.toBeUndefined();
     expect(mockLogger.debug).toHaveBeenCalledWith(
-      expect.stringContaining("Typing indicator not sent for conversation conv-2"),
+      expect.stringContaining(`Typing indicator not sent for conversation ${CONV}`),
     );
   });
 
   it("startTyping does not throw on errors and logs them at debug level", async () => {
     vi.spyOn(globalThis, "fetch").mockRejectedValueOnce(new Error("network down"));
-    await expect(adapter.startTyping("zernio:acc-1:conv-2")).resolves.toBeUndefined();
+    await expect(adapter.startTyping(THREAD)).resolves.toBeUndefined();
     expect(mockLogger.debug).toHaveBeenCalledWith(
-      expect.stringContaining("Failed to send typing indicator for conversation conv-2"),
+      expect.stringContaining(`Failed to send typing indicator for conversation ${CONV}`),
     );
   });
 
   it("postMessage sends text via API", async () => {
     vi.spyOn(globalThis, "fetch").mockResolvedValueOnce(
-      new Response(JSON.stringify({ success: true, data: { messageId: "m1" } }), { status: 200 }),
+      new Response(JSON.stringify({ conversationId: CONV, messageId: "m1" }), { status: 200 }),
     );
-    const result = await adapter.postMessage("zernio:acc-1:conv-2", "Hello!");
+    const result = await adapter.postMessage(THREAD, "Hello!");
     expect(result.id).toBe("m1");
-    expect(result.threadId).toBe("zernio:acc-1:conv-2");
-    const body = JSON.parse((fetch as any).mock.calls[0][1].body);
-    expect(body.message).toBe("Hello!");
-    expect(body.accountId).toBe("acc-1");
+    expect(result.threadId).toBe(THREAD);
+    expect(sentBodyOf(vi.mocked(fetch).mock.calls[0])).toEqual({ conversationId: CONV, message: "Hello!" });
+  });
+
+  it("postMessage on an openDM thread starts the conversation with accountId and to", async () => {
+    vi.spyOn(globalThis, "fetch").mockResolvedValueOnce(
+      new Response(JSON.stringify({ conversationId: CONV, messageId: "m1" }), { status: 200 }),
+    );
+    const threadId = await adapter.openDM("acc-1:+16505551234");
+    await adapter.postMessage(threadId, "Hi");
+    expect(sentBodyOf(vi.mocked(fetch).mock.calls[0])).toEqual({ accountId: "acc-1", to: "+16505551234", message: "Hi" });
   });
 
   it("editMessage sends text field (not message) to API", async () => {
     vi.spyOn(globalThis, "fetch").mockResolvedValueOnce(
-      new Response(JSON.stringify({ success: true, data: { messageId: 42 } }), { status: 200 }),
+      new Response(JSON.stringify({ id: "42", conversationId: CONV }), { status: 200 }),
     );
-    await adapter.editMessage("zernio:acc-1:conv-2", "42", "Updated text");
-    const body = JSON.parse((fetch as any).mock.calls[0][1].body);
-    expect(body.text).toBe("Updated text");
-    expect(body.message).toBeUndefined();
+    await adapter.editMessage(THREAD, "42", "Updated text");
+    expect(sentBodyOf(vi.mocked(fetch).mock.calls[0])).toEqual({ text: "Updated text" });
   });
 
   it("fetchMessages parses the real REST flat shape (issue #3)", async () => {
@@ -692,14 +706,12 @@ describe("API-backed methods", () => {
     // returns a flat senderId. This must not throw.
     vi.spyOn(globalThis, "fetch").mockResolvedValueOnce(
       new Response(JSON.stringify({
-        status: "success",
-        messages: [makeRestMessage({ message: "hi there" })],
+        data: [makeRestMessage({ message: "hi there" })],
         pagination: { hasMore: false, nextCursor: null },
-        sortOrderApplied: "desc",
-        lastUpdated: "2026-03-29T10:00:00Z",
+        sortApplied: "sent-desc",
       }), { status: 200 }),
     );
-    const result = await adapter.fetchMessages("zernio:acc-1:conv-2", { limit: 10 });
+    const result = await adapter.fetchMessages(THREAD, { limit: 10 });
     expect(result.messages).toHaveLength(1);
     expect(result.messages[0].text).toBe("hi there");
     expect(result.messages[0].author.userId).toBe("13866666863");
@@ -709,57 +721,53 @@ describe("API-backed methods", () => {
   it("fetchMessages still tolerates the nested webhook shape", async () => {
     vi.spyOn(globalThis, "fetch").mockResolvedValueOnce(
       new Response(JSON.stringify({
-        status: "success",
-        messages: [makeRawMessage()],
-        lastUpdated: "2026-03-29T10:00:00Z",
+        data: [makeRawMessage()],
+        pagination: { hasMore: false, nextCursor: null },
       }), { status: 200 }),
     );
-    const result = await adapter.fetchMessages("zernio:acc-1:conv-2");
+    const result = await adapter.fetchMessages(THREAD);
     expect(result.messages).toHaveLength(1);
     expect(result.messages[0].text).toBe("Hello from Instagram");
     expect(result.messages[0].author.userId).toBe("user-001");
   });
 
-  it("fetchMessages forwards limit/cursor and maps default direction to desc", async () => {
+  it("fetchMessages forwards limit/cursor and maps default direction to sent-desc", async () => {
     const spy = vi.spyOn(globalThis, "fetch").mockResolvedValueOnce(
       new Response(JSON.stringify({
-        status: "success",
-        messages: [],
+        data: [],
         pagination: { hasMore: false, nextCursor: null },
-        lastUpdated: "2026-03-29T10:00:00Z",
       }), { status: 200 }),
     );
-    await adapter.fetchMessages("zernio:acc-1:conv-2", { limit: 10, cursor: "db:abc_1" });
+    await adapter.fetchMessages(THREAD, { limit: 10, cursor: "db:abc_1" });
     const url = String(spy.mock.calls[0][0]);
     expect(url).toContain("limit=10");
-    expect(url).toContain("sortOrder=desc"); // default direction "backward" = most recent
+    expect(url).toContain("sort=sent-desc");
+    expect(url).not.toContain("accountId");
     expect(url).toContain("cursor=db%3Aabc_1");
   });
 
-  it("fetchMessages direction:forward maps to sortOrder=asc", async () => {
+  it("fetchMessages direction:forward maps to sort=sent-asc", async () => {
     const spy = vi.spyOn(globalThis, "fetch").mockResolvedValueOnce(
-      new Response(JSON.stringify({ status: "success", messages: [], lastUpdated: "x" }), { status: 200 }),
+      new Response(JSON.stringify({ data: [], pagination: { hasMore: false, nextCursor: null } }), { status: 200 }),
     );
-    await adapter.fetchMessages("zernio:acc-1:conv-2", { direction: "forward" });
-    expect(String(spy.mock.calls[0][0])).toContain("sortOrder=asc");
+    await adapter.fetchMessages(THREAD, { direction: "forward" });
+    expect(String(spy.mock.calls[0][0])).toContain("sort=sent-asc");
   });
 
   it("fetchMessages returns most-recent page oldest-first (reverses desc) and wires nextCursor", async () => {
     // REST desc gives newest-first; FetchResult requires oldest-first within the page.
     vi.spyOn(globalThis, "fetch").mockResolvedValueOnce(
       new Response(JSON.stringify({
-        status: "success",
-        messages: [
+        data: [
           makeRestMessage({ id: "m3", message: "third", createdAt: "2026-03-29T10:03:00.000Z" }),
           makeRestMessage({ id: "m2", message: "second", createdAt: "2026-03-29T10:02:00.000Z" }),
           makeRestMessage({ id: "m1", message: "first", createdAt: "2026-03-29T10:01:00.000Z" }),
         ],
         pagination: { hasMore: true, nextCursor: "db:older_1" },
-        sortOrderApplied: "desc",
-        lastUpdated: "x",
+        sortApplied: "sent-desc",
       }), { status: 200 }),
     );
-    const result = await adapter.fetchMessages("zernio:acc-1:conv-2", { limit: 3 });
+    const result = await adapter.fetchMessages(THREAD, { limit: 3 });
     expect(result.messages.map((m) => m.text)).toEqual(["first", "second", "third"]);
     expect(result.nextCursor).toBe("db:older_1");
   });
@@ -767,18 +775,16 @@ describe("API-backed methods", () => {
   it("fetchThread returns thread info with metadata", async () => {
     vi.spyOn(globalThis, "fetch").mockResolvedValueOnce(
       new Response(JSON.stringify({
-        data: {
-          id: "conv-2",
-          accountId: "acc-1",
-          platform: "telegram",
-          status: "active",
-          participantName: "Jane",
-          participantUsername: "janedoe",
-        },
+        id: CONV,
+        accountId: "acc-1",
+        platform: "telegram",
+        status: "active",
+        participantName: "Jane",
+        participantUsername: "janedoe",
       }), { status: 200 }),
     );
-    const result = await adapter.fetchThread("zernio:acc-1:conv-2");
-    expect(result.id).toBe("zernio:acc-1:conv-2");
+    const result = await adapter.fetchThread(THREAD);
+    expect(result.id).toBe(THREAD);
     expect(result.channelId).toBe("acc-1");
     expect(result.isDM).toBe(true);
     expect(result.metadata.platform).toBe("telegram");
@@ -802,17 +808,15 @@ describe("stream", () => {
 
   /** Mock for the GET fetchThread call that stream() uses to learn the platform. */
   function mockFetchThread(platform: string): Response {
-    return new Response(JSON.stringify({
-      data: { id: "conv-2", accountId: "acc-1", platform, status: "active" },
-    }), { status: 200 });
+    return new Response(JSON.stringify({ id: CONV, accountId: "acc-1", platform, status: "active" }), { status: 200 });
   }
 
   it("non-editable platform: buffers full stream and posts ONCE with complete text", async () => {
     const spy = vi.spyOn(globalThis, "fetch")
       .mockResolvedValueOnce(mockFetchThread("whatsapp"))      // fetchThread
-      .mockResolvedValueOnce(new Response(JSON.stringify({ success: true, data: { messageId: "wamid.X" } }), { status: 200 })); // sendMessage
+      .mockResolvedValueOnce(new Response(JSON.stringify({ conversationId: CONV, messageId: "wamid.X" }), { status: 200 })); // sendMessage
 
-    const result = await adapter.stream("zernio:acc-1:conv-2", asyncChunks("Hello", " ", "world"));
+    const result = await adapter.stream(THREAD, asyncChunks("Hello", " ", "world"));
 
     // Exactly one POST send (after the GET fetchThread); no PATCH edits.
     const calls = spy.mock.calls;
@@ -826,11 +830,11 @@ describe("stream", () => {
 
   it("telegram: posts then edits (live streaming)", async () => {
     const spy = vi.spyOn(globalThis, "fetch")
-      .mockResolvedValue(new Response(JSON.stringify({ success: true, data: { messageId: "tg-1" } }), { status: 200 }));
+      .mockResolvedValue(new Response(JSON.stringify({ conversationId: CONV, messageId: "tg-1" }), { status: 200 }));
     // First call is fetchThread (GET) returning telegram
     spy.mockResolvedValueOnce(mockFetchThread("telegram"));
 
-    const result = await adapter.stream("zernio:acc-1:conv-2", asyncChunks("Hel", "lo"));
+    const result = await adapter.stream(THREAD, asyncChunks("Hel", "lo"));
     const editCalls = spy.mock.calls.filter((c) => c[1]?.method === "PATCH");
     expect(editCalls.length).toBeGreaterThanOrEqual(1); // at least the final edit
     expect(result.raw.text).toBe("Hello");
@@ -839,9 +843,9 @@ describe("stream", () => {
   it("falls back to post-once if platform detection fails", async () => {
     const spy = vi.spyOn(globalThis, "fetch")
       .mockResolvedValueOnce(new Response("boom", { status: 500 }))  // fetchThread fails
-      .mockResolvedValueOnce(new Response(JSON.stringify({ success: true, data: { messageId: "x" } }), { status: 200 }));
+      .mockResolvedValueOnce(new Response(JSON.stringify({ conversationId: CONV, messageId: "x" }), { status: 200 }));
 
-    const result = await adapter.stream("zernio:acc-1:conv-2", asyncChunks("a", "b", "c"));
+    const result = await adapter.stream(THREAD, asyncChunks("a", "b", "c"));
     const editCalls = spy.mock.calls.filter((c) => c[1]?.method === "PATCH");
     expect(editCalls).toHaveLength(0);
     expect(result.raw.text).toBe("abc");
