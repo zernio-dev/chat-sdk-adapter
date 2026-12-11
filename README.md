@@ -65,7 +65,7 @@ Since 1.0.0 the adapter talks to the [Zernio API v2](https://zernio.com/openapi-
 | `addReaction` | `POST /v1/inbox/conversations/{id}/messages/{messageId}/reactions` | `POST /conversations/{id}/messages/{messageId}/reactions` |
 | `removeReaction` | `DELETE /v1/inbox/conversations/{id}/messages/{messageId}/reactions` | `DELETE /conversations/{id}/messages/{messageId}/reactions` |
 
-File uploads stay on v1: `uploadMedia` still posts the file as multipart to `https://zernio.com/api/v1/media/upload-direct`, because v2 has no multipart upload operation yet. That URL ignores `baseUrl`. A `baseUrl` that does not end in `/v2` throws when the adapter is created.
+File uploads use v2 too: `uploadMedia` starts an upload with `POST /media/uploads`, puts the bytes to the presigned `uploadUrl` it returns, and confirms it with `POST /media/uploads/{uploadId}/complete`. A `baseUrl` that does not end in `/v2` throws when the adapter is created.
 
 Upgrading from 0.x: see [CHANGELOG.md](CHANGELOG.md). Thread ids keep the `zernio:{accountId}:{conversationId}` format, so stored conversation threads keep working. Stored `openDM` threads keep working only on platforms where v2 can start a conversation (see [Opening Conversations](#opening-conversations)).
 

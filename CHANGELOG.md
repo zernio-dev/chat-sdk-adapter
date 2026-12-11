@@ -1,5 +1,12 @@
 # Changelog
 
+## 1.0.1 (2026-12-11)
+
+### Fixed
+
+- `uploadMedia` now uses the Zernio API v2, like every other call: `POST /media/uploads`, a `PUT` of the bytes to the presigned `uploadUrl`, then `POST /media/uploads/{uploadId}/complete`. It follows `baseUrl` and no longer calls `https://zernio.com/api/v1/media/upload-direct`. It returns the upload id as `mediaId`.
+- The content type must be one that v2 accepts (images, video, audio, PDF and subtitles); another type answers 400 before any bytes are sent.
+
 ## 1.0.0 (2026-12-07)
 
 The adapter now uses the [Zernio API v2](https://zernio.com/openapi-v2.json) (`https://api.zernio.com/v2`). The Chat SDK adapter methods (`postMessage`, `editMessage`, `deleteMessage`, `fetchMessages`, `fetchThread`, `startTyping`, `addReaction`, `removeReaction`, `stream`, `openDM`, `openConversation`) keep their signatures. The exported `ZernioApiClient` changes, so this is a major release.

@@ -740,20 +740,26 @@ describe("API-backed methods", () => {
       expect(sentBodyOf(spy.mock.calls[2])).toMatchObject({ toUsername: "@ana" });
     });
 
-    it("sends SMS files as mediaUrls from the v1 upload, without attachmentUrl", async () => {
-      const spy = vi.spyOn(globalThis, "fetch")
-        .mockResolvedValueOnce(jsonResponse({ id: "acc-1", platform: "sms" }))
-        .mockResolvedValueOnce(jsonResponse({ url: "https://cdn.example/a.png" }))
-        .mockResolvedValueOnce(jsonResponse({ url: "https://cdn.example/b.png" }))
-        .mockResolvedValueOnce(jsonResponse({ conversationId: CONV, messageId: "m1" }));
+    function uploadResponses(name: string): Response[] {
+      return [
+        jsonResponse({ id: `up-${name}`, uploadUrl: `https://uploads.example/${name}?sig=1`, url: `https://cdn.example/${name}`, expiresIn: 3600 }),
+        new Response(null, { status: 200 }),
+        jsonResponse({ id: `up-${name}`, url: `https://cdn.example/${name}`, status: "completed" }),
+      ];
+    }
+
+    it("sends SMS files as mediaUrls from the v2 upload, without attachmentUrl", async () => {
+      const spy = vi.spyOn(globalThis, "fetch").mockResolvedValueOnce(jsonResponse({ id: "acc-1", platform: "sms" }));
+      for (const response of [...uploadResponses("a.png"), ...uploadResponses("b.png")]) spy.mockResolvedValueOnce(response);
+      spy.mockResolvedValueOnce(jsonResponse({ conversationId: CONV, messageId: "m1" }));
       const files = [
         { data: Buffer.from("a"), mimeType: "image/png", filename: "a.png" },
         { data: Buffer.from("b"), mimeType: "image/png", filename: "b.png" },
       ];
       const result = await adapter.postMessage("zernio:acc-1:+16505551234", { markdown: "Look", files } as never);
-      expect(spy).toHaveBeenCalledTimes(4);
-      expect(String(spy.mock.calls[1][0])).toBe("https://zernio.com/api/v1/media/upload-direct");
-      const body = sentBodyOf(spy.mock.calls[3]);
+      expect(spy).toHaveBeenCalledTimes(8);
+      expect(String(spy.mock.calls[1][0])).toBe("https://api.zernio.com/v2/media/uploads");
+      const body = sentBodyOf(spy.mock.calls[7]);
       expect(body).toMatchObject({
         accountId: "acc-1",
         to: "+16505551234",

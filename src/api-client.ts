@@ -26,8 +26,6 @@ const USER_AGENT = `chat-sdk-adapter/${PACKAGE_VERSION}`;
 
 export const DEFAULT_API_BASE_URL = "https://api.zernio.com/v2";
 
-const V1_MEDIA_UPLOAD_URL = "https://zernio.com/api/v1/media/upload-direct";
-
 type HttpMethod = "GET" | "POST" | "PATCH" | "DELETE";
 
 interface ApiRequest {
@@ -204,36 +202,34 @@ export class ZernioApiClient {
   async uploadMedia(
     data: Buffer | ArrayBuffer | Blob,
     mimeType?: string,
-  ): Promise<{ url: string; mediaId?: string; attachmentType: "image" | "video" | "audio" | "file" }> {
-    const formData = new FormData();
-    const blob = data instanceof Blob
-      ? data
-      : new Blob([data], { type: mimeType || "application/octet-stream" });
-    formData.append("file", blob, `upload.${mimeType?.split("/")[1] || "bin"}`);
-    if (mimeType) formData.append("contentType", mimeType);
+  ): Promise<{ url: string; mediaId: string; attachmentType: "image" | "video" | "audio" | "file" }> {
+    const contentType = mimeType || (data instanceof Blob ? data.type : "") || "application/octet-stream";
+    const file = data instanceof Blob ? data : new Blob([data], { type: contentType });
+    const upload = await this.request<{ id: string; uploadUrl: string }>({
+      method: "POST",
+      path: "/media/uploads",
+      body: { filename: `upload.${contentType.split("/")[1] || "bin"}`, contentType, size: file.size },
+      idempotent: true,
+    });
+    await this.putFile({ uploadUrl: upload.uploadUrl, file, contentType });
+    const completed = await this.request<{ id: string; url: string }>({
+      method: "POST",
+      path: `/media/uploads/${encodeURIComponent(upload.id)}/complete`,
+    });
+    return { url: completed.url, mediaId: completed.id, attachmentType: attachmentTypeOf(contentType) };
+  }
 
+  private async putFile({ uploadUrl, file, contentType }: { uploadUrl: string; file: Blob; contentType: string }): Promise<void> {
     let response: Response;
     try {
-      response = await fetch(V1_MEDIA_UPLOAD_URL, {
-        method: "POST",
-        headers: { Authorization: `Bearer ${this.apiKey}`, "User-Agent": USER_AGENT },
-        body: formData,
-      });
+      response = await fetch(uploadUrl, { method: "PUT", headers: { "Content-Type": contentType }, body: file });
     } catch (error) {
-      throw new NetworkError(
-        ADAPTER_NAME,
-        "Media upload request failed",
-        error instanceof Error ? error : undefined,
-      );
+      throw new NetworkError(ADAPTER_NAME, "Media upload request failed", error instanceof Error ? error : undefined);
     }
-
     if (!response.ok) {
       const errorBody = await response.text().catch(() => "");
-      throw new NetworkError(ADAPTER_NAME, `Media upload failed: ${errorBody}`);
+      throw new NetworkError(ADAPTER_NAME, `Media upload failed: HTTP ${response.status} ${errorBody}`.trim());
     }
-
-    const uploaded = await response.json() as { url: string; mediaId?: string };
-    return { ...uploaded, attachmentType: attachmentTypeOf(mimeType) };
   }
 
   private async request<T>({ method, path, body, idempotent }: ApiRequest): Promise<T> {
