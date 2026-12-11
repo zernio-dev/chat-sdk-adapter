@@ -759,6 +759,7 @@ describe("API-backed methods", () => {
       const result = await adapter.postMessage("zernio:acc-1:+16505551234", { markdown: "Look", files } as never);
       expect(spy).toHaveBeenCalledTimes(8);
       expect(String(spy.mock.calls[1][0])).toBe("https://api.zernio.com/v2/media/uploads");
+      expect(sentBodyOf(spy.mock.calls[1])).toMatchObject({ filename: "a.png", contentType: "image/png" });
       const body = sentBodyOf(spy.mock.calls[7]);
       expect(body).toMatchObject({
         accountId: "acc-1",

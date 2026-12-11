@@ -5,7 +5,8 @@
 ### Fixed
 
 - `uploadMedia` now uses the Zernio API v2, like every other call: `POST /media/uploads`, a `PUT` of the bytes to the presigned `uploadUrl`, then `POST /media/uploads/{uploadId}/complete`. It follows `baseUrl` and no longer calls `https://zernio.com/api/v1/media/upload-direct`. It returns the upload id as `mediaId`.
-- The content type must be one that v2 accepts (images, video, audio, PDF and subtitles); another type answers 400 before any bytes are sent.
+- `uploadMedia(data, mimeType, filename)` takes the file name as an optional third argument, and the adapter passes each file's `filename`. The upload keeps that name, and a file without `mimeType` gets its type from the extension (`report.pdf` is `application/pdf`).
+- The content type is sent without parameters and in lower case (`audio/ogg; codecs=opus` is sent as `audio/ogg`), as v1 did. It must be one that v2 accepts (images, video, audio, PDF and subtitles); another type answers 400 before any bytes are sent.
 
 ## 1.0.0 (2026-12-07)
 

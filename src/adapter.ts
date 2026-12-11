@@ -433,7 +433,7 @@ export class ZernioAdapter implements Adapter<ZernioThreadId, ZernioRawMessage> 
 
     if (files.length > 0) {
       try {
-        const uploaded = await this.api.uploadMedia(files[0].data, files[0].mimeType);
+        const uploaded = await this.api.uploadMedia(files[0].data, files[0].mimeType, files[0].filename);
         body.attachmentUrl = uploaded.url;
         body.attachmentType = uploaded.attachmentType;
       } catch {
@@ -450,7 +450,7 @@ export class ZernioAdapter implements Adapter<ZernioThreadId, ZernioRawMessage> 
     // Send additional file attachments as separate messages (one per request)
     for (let i = 1; i < files.length; i++) {
       try {
-        const uploaded = await this.api.uploadMedia(files[i].data, files[i].mimeType);
+        const uploaded = await this.api.uploadMedia(files[i].data, files[i].mimeType, files[i].filename);
         await this.api.sendMessage({
           ...target,
           attachmentUrl: uploaded.url,
@@ -500,7 +500,7 @@ export class ZernioAdapter implements Adapter<ZernioThreadId, ZernioRawMessage> 
     const urls: string[] = [];
     for (const file of files) {
       try {
-        urls.push((await this.api.uploadMedia(file.data, file.mimeType)).url);
+        urls.push((await this.api.uploadMedia(file.data, file.mimeType, file.filename)).url);
       } catch {
         this.logger.warn("File upload failed. Use the ZernioApiClient directly with mediaUrls for file sending.");
       }

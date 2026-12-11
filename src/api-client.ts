@@ -46,6 +46,46 @@ function attachmentTypeOf(mimeType?: string): "image" | "video" | "audio" | "fil
   return "file";
 }
 
+const CONTENT_TYPES_BY_EXTENSION: Record<string, string> = {
+  jpg: "image/jpeg",
+  jpeg: "image/jpeg",
+  png: "image/png",
+  webp: "image/webp",
+  gif: "image/gif",
+  mp4: "video/mp4",
+  mpeg: "video/mpeg",
+  mpg: "video/mpeg",
+  mov: "video/quicktime",
+  avi: "video/x-msvideo",
+  webm: "video/webm",
+  m4v: "video/x-m4v",
+  pdf: "application/pdf",
+  mp3: "audio/mpeg",
+  aac: "audio/aac",
+  ogg: "audio/ogg",
+  oga: "audio/ogg",
+  opus: "audio/ogg",
+  wav: "audio/wav",
+  m4a: "audio/x-m4a",
+  srt: "application/x-subrip",
+  vtt: "text/vtt",
+};
+
+function extensionOf(filename?: string): string {
+  const dot = filename?.lastIndexOf(".") ?? -1;
+  return dot >= 0 ? filename!.slice(dot + 1).toLowerCase() : "";
+}
+
+function uploadContentTypeOf({ data, mimeType, filename }: {
+  data: Buffer | ArrayBuffer | Blob;
+  mimeType?: string;
+  filename?: string;
+}): string {
+  const declared = mimeType || (data instanceof Blob ? data.type : "");
+  const normalized = declared.split(";")[0].trim().toLowerCase();
+  return normalized || CONTENT_TYPES_BY_EXTENSION[extensionOf(filename)] || "application/octet-stream";
+}
+
 function errorMessageOf(errorBody: string, status: number): string {
   try {
     const parsed = JSON.parse(errorBody);
@@ -202,13 +242,14 @@ export class ZernioApiClient {
   async uploadMedia(
     data: Buffer | ArrayBuffer | Blob,
     mimeType?: string,
+    filename?: string,
   ): Promise<{ url: string; mediaId: string; attachmentType: "image" | "video" | "audio" | "file" }> {
-    const contentType = mimeType || (data instanceof Blob ? data.type : "") || "application/octet-stream";
+    const contentType = uploadContentTypeOf({ data, mimeType, filename });
     const file = data instanceof Blob ? data : new Blob([data], { type: contentType });
     const upload = await this.request<{ id: string; uploadUrl: string }>({
       method: "POST",
       path: "/media/uploads",
-      body: { filename: `upload.${contentType.split("/")[1] || "bin"}`, contentType, size: file.size },
+      body: { filename: filename || `upload.${contentType.split("/")[1] || "bin"}`, contentType, size: file.size },
       idempotent: true,
     });
     await this.putFile({ uploadUrl: upload.uploadUrl, file, contentType });

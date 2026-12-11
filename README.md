@@ -410,7 +410,7 @@ await client.sendTyping(conversationId);
 await client.addReaction({ conversationId, messageId, emoji: "👍" });
 
 // Upload media (still on v1 multipart)
-const { url, attachmentType } = await client.uploadMedia(fileBuffer, "image/jpeg");
+const { url, attachmentType } = await client.uploadMedia(fileBuffer, "image/jpeg", "photo.jpg");
 
 // Send, or start a conversation from a recipient (WhatsApp needs a template)
 const sent = await client.sendMessage({

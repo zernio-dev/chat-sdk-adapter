@@ -330,6 +330,25 @@ describe("ZernioApiClient", () => {
       expect(uploaded.attachmentType).toBe("file");
     });
 
+    it("strips content type parameters and case, as v1 did", async () => {
+      mockUpload();
+
+      const uploaded = await client.uploadMedia(Buffer.from("og"), "Audio/OGG; codecs=opus");
+
+      expect(sentBody(0)).toEqual({ filename: "upload.ogg", contentType: "audio/ogg", size: 2 });
+      expect(fetchCall(1)[1].headers).toEqual({ "Content-Type": "audio/ogg" });
+      expect(uploaded.attachmentType).toBe("audio");
+    });
+
+    it("infers the content type from the filename and keeps the filename", async () => {
+      mockUpload();
+
+      const uploaded = await client.uploadMedia(Buffer.from("%PDF"), undefined, "Invoice-2026.PDF");
+
+      expect(sentBody(0)).toEqual({ filename: "Invoice-2026.PDF", contentType: "application/pdf", size: 4 });
+      expect(uploaded.attachmentType).toBe("file");
+    });
+
     it("fails without completing when the presigned PUT is refused", async () => {
       const spy = mockUpload(403);
 
