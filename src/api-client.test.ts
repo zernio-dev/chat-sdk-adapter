@@ -279,16 +279,89 @@ describe("ZernioApiClient", () => {
   });
 
   describe("uploadMedia", () => {
-    it("stays on the v1 multipart upload and returns the attachment type", async () => {
-      mockJson({ url: "https://cdn.example/f.png" });
+    function mockUpload(putStatus = 200) {
+      return vi.spyOn(globalThis, "fetch")
+        .mockResolvedValueOnce(new Response(JSON.stringify({
+          id: "up-1",
+          uploadUrl: "https://uploads.example/f.png?sig=1",
+          url: "https://media.zernio.com/temp/f.png",
+          expiresIn: 3600,
+        }), { status: 201 }))
+        .mockResolvedValueOnce(new Response(putStatus === 200 ? null : "denied", { status: putStatus }))
+        .mockResolvedValueOnce(new Response(JSON.stringify({
+          id: "up-1",
+          url: "https://media.zernio.com/temp/f.png",
+          status: "completed",
+        }), { status: 200 }));
+    }
 
-      const uploaded = await client.uploadMedia(Buffer.from("x"), "image/png");
+    it("starts a v2 upload, puts the bytes to the presigned URL and completes it", async () => {
+      mockUpload();
 
-      const [url, init] = fetchCall();
-      expect(url).toBe("https://zernio.com/api/v1/media/upload-direct");
-      expect(init.headers["User-Agent"]).toBe(`chat-sdk-adapter/${PACKAGE_VERSION}`);
-      expect(init.body).toBeInstanceOf(FormData);
-      expect(uploaded).toEqual({ url: "https://cdn.example/f.png", attachmentType: "image" });
+      const uploaded = await client.uploadMedia(Buffer.from("xyz"), "image/png");
+
+      const [startUrl, startInit] = fetchCall(0);
+      expect(startUrl).toBe(`${baseUrl}/media/uploads`);
+      expect(startInit.method).toBe("POST");
+      expect(startInit.headers["Idempotency-Key"]).toBeTruthy();
+      expect(startInit.headers["User-Agent"]).toBe(`chat-sdk-adapter/${PACKAGE_VERSION}`);
+      expect(sentBody(0)).toEqual({ filename: "upload.png", contentType: "image/png", size: 3 });
+
+      const [putUrl, putInit] = fetchCall(1);
+      expect(putUrl).toBe("https://uploads.example/f.png?sig=1");
+      expect(putInit.method).toBe("PUT");
+      expect(putInit.headers).toEqual({ "Content-Type": "image/png" });
+      expect(putInit.body).toBeInstanceOf(Blob);
+
+      const [completeUrl, completeInit] = fetchCall(2);
+      expect(completeUrl).toBe(`${baseUrl}/media/uploads/up-1/complete`);
+      expect(completeInit.method).toBe("POST");
+      expect(completeInit.body).toBeUndefined();
+
+      expect(uploaded).toEqual({ url: "https://media.zernio.com/temp/f.png", mediaId: "up-1", attachmentType: "image" });
+    });
+
+    it("takes the content type of a Blob when no mime type is given", async () => {
+      mockUpload();
+
+      const uploaded = await client.uploadMedia(new Blob(["%PDF"], { type: "application/pdf" }));
+
+      expect(sentBody(0)).toEqual({ filename: "upload.pdf", contentType: "application/pdf", size: 4 });
+      expect(uploaded.attachmentType).toBe("file");
+    });
+
+    it("strips content type parameters and case, as v1 did", async () => {
+      mockUpload();
+
+      const uploaded = await client.uploadMedia(Buffer.from("og"), "Audio/OGG; codecs=opus");
+
+      expect(sentBody(0)).toEqual({ filename: "upload.ogg", contentType: "audio/ogg", size: 2 });
+      expect(fetchCall(1)[1].headers).toEqual({ "Content-Type": "audio/ogg" });
+      expect(uploaded.attachmentType).toBe("audio");
+    });
+
+    it("infers the content type from the filename and keeps the filename", async () => {
+      mockUpload();
+
+      const uploaded = await client.uploadMedia(Buffer.from("%PDF"), undefined, "Invoice-2026.PDF");
+
+      expect(sentBody(0)).toEqual({ filename: "Invoice-2026.PDF", contentType: "application/pdf", size: 4 });
+      expect(uploaded.attachmentType).toBe("file");
+    });
+
+    it("fails without completing when the presigned PUT is refused", async () => {
+      const spy = mockUpload(403);
+
+      await expect(client.uploadMedia(Buffer.from("x"), "image/png")).rejects.toThrow(NetworkError);
+      expect(spy).toHaveBeenCalledTimes(2);
+    });
+
+    it("never calls the v1 upload", async () => {
+      const spy = mockUpload();
+
+      await client.uploadMedia(Buffer.from("x"), "video/mp4");
+
+      expect(spy.mock.calls.map(([url]) => String(url)).some((url) => url.includes("/v1/"))).toBe(false);
     });
   });
 
