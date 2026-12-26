@@ -21,17 +21,18 @@ import { Chat } from "chat";
 import { createZernioAdapter } from "@zernio/chat-sdk-adapter";
 import { createMemoryState } from "@chat-adapter/state-memory";
 
+export const adapter = createZernioAdapter();
+
 export const bot = new Chat({
   userName: "pizza-bot",
   adapters: {
-    zernio: createZernioAdapter(),
+    zernio: adapter,
   },
   state: createMemoryState(),
 });
 
-// Register a handler. The pattern is a RegExp — use /.*/ to match every message.
-bot.onNewMessage(/.*/, async (thread, message) => {
-  // This handler fires for messages from ALL connected platforms
+// Zernio delivers inbox conversations as direct messages.
+bot.onDirectMessage(async (thread, message) => {
   const platform = (message.raw as any).platform; // "instagram", "telegram", etc.
   await thread.post(`Hello from ${platform}!`);
 });
@@ -55,15 +56,15 @@ Since 1.0.0 the adapter talks to the [Zernio API v2](https://zernio.com/openapi-
 | Adapter / client call | v1 route (0.x) | v2 operation |
 |---|---|---|
 | `postMessage`, `stream`, `sendMessage` and the WhatsApp helpers | `POST /v1/inbox/conversations/{id}/messages` | `POST /messages` (`sendMessage`) |
-| `openConversation`, every `post()` on an `openDM` thread | `POST /v1/inbox/conversations` | `POST /messages` with `accountId` and `to` (or `toUsername`); an `openDM` thread first reads the platform with `GET /accounts/{accountId}` |
-| `editMessage` | `PATCH /v1/inbox/conversations/{id}/messages/{messageId}` | `PATCH /conversations/{id}/messages/{messageId}` |
-| `deleteMessage` | `DELETE /v1/inbox/conversations/{id}/messages/{messageId}` | `DELETE /conversations/{id}/messages/{messageId}` |
-| `fetchMessages` | `GET /v1/inbox/conversations/{id}/messages` | `GET /conversations/{id}/messages` |
-| `fetchThread`, `fetchConversation` | `GET /v1/inbox/conversations/{id}` | `GET /conversations/{id}` |
+| `openConversation`, `postMessage` on an `openDM` thread | `POST /v1/inbox/conversations` | `POST /messages` with `accountId` and `to` (or `toUsername`); an `openDM` thread first reads the platform with `GET /accounts/{accountId}` |
+| `editMessage` | `PATCH /v1/inbox/conversations/{id}/messages/{messageId}` | `PATCH /conversations/{conversationId}/messages/{messageId}` |
+| `deleteMessage` | `DELETE /v1/inbox/conversations/{id}/messages/{messageId}` | `DELETE /conversations/{conversationId}/messages/{messageId}` |
+| `fetchMessages` | `GET /v1/inbox/conversations/{id}/messages` | `GET /conversations/{conversationId}/messages` |
+| `fetchThread`, `fetchConversation` | `GET /v1/inbox/conversations/{id}` | `GET /conversations/{conversationId}` |
 | `listConversations` | `GET /v1/inbox/conversations` | `GET /conversations` |
-| `startTyping`, `sendTyping` | `POST /v1/inbox/conversations/{id}/typing` | `POST /conversations/{id}/typing-indicators` |
-| `addReaction` | `POST /v1/inbox/conversations/{id}/messages/{messageId}/reactions` | `POST /conversations/{id}/messages/{messageId}/reactions` |
-| `removeReaction` | `DELETE /v1/inbox/conversations/{id}/messages/{messageId}/reactions` | `DELETE /conversations/{id}/messages/{messageId}/reactions` |
+| `startTyping`, `sendTyping` | `POST /v1/inbox/conversations/{id}/typing` | `POST /conversations/{conversationId}/typing-indicators` |
+| `addReaction` | `POST /v1/inbox/conversations/{id}/messages/{messageId}/reactions` | `POST /conversations/{conversationId}/messages/{messageId}/reactions` |
+| `removeReaction` | `DELETE /v1/inbox/conversations/{id}/messages/{messageId}/reactions` | `DELETE /conversations/{conversationId}/messages/{messageId}/reactions` |
 
 File uploads use v2 too: `uploadMedia` starts an upload with `POST /media/uploads`, puts the bytes to the presigned `uploadUrl` it returns, and confirms it with `POST /media/uploads/{uploadId}/complete`. A `baseUrl` that does not end in `/v2` throws when the adapter is created.
 
@@ -152,9 +153,9 @@ const { accountId, conversationId } = adapter.decodeThreadId(threadId);
 |---------|-----------|-------|
 | Send messages | Yes | Text messages across all platforms |
 | Rich messages (cards) | Yes | Buttons + templates on FB, IG, Telegram, WhatsApp; card `Select`/`RadioSelect` → WhatsApp interactive **list** |
-| WhatsApp rich messages | Yes | Interactive lists, cta_url buttons, flows, location-request + voice-call buttons, location pins, contact cards, approved templates, quoted replies — via `ZernioApiClient` ([see below](#whatsapp-rich-messages)) |
+| WhatsApp rich messages | Yes | Interactive lists, cta_url buttons, flows, location-request + voice-call buttons, location pins, contact cards, approved templates, quoted replies via `ZernioApiClient` ([see below](#whatsapp-rich-messages)) |
 | Inbound interactive replies | Yes | Button taps, list selections, and flow responses on `message.raw.metadata` ([see below](#inbound-interactive-replies)) |
-| Open conversation by recipient | Yes | `openDM` / `openConversation` — cold-start a chat from a phone number ([see below](#opening-conversations)) |
+| Open conversation by recipient | Yes | Start a chat from a phone number with `openDM` or `openConversation` ([see below](#opening-conversations)) |
 | Edit messages | Partial | Telegram only |
 | Delete messages | Partial | Telegram, X (full delete); Bluesky, Reddit (self-only) |
 | Send reactions | Partial | Telegram, WhatsApp, Instagram, Facebook Messenger (add/remove emoji) |
@@ -219,6 +220,7 @@ await thread.post(
       Actions([
         Select({
           id: "plan",
+          label: "Plan",
           placeholder: "Choose plan", // becomes the list's open button (max 20 chars)
           options: [
             SelectOption({ label: "Basic", value: "basic", description: "$10/mo" }),
@@ -272,10 +274,10 @@ await client.reply({ conversationId, replyTo: "wamid.HBg...", message: "Thanks, 
 
 ## Inbound Interactive Replies
 
-When a user taps a reply button, picks a list row, or submits a WhatsApp Flow, it arrives as a normal `onNewMessage` whose interactive context is on `message.raw.metadata`:
+When a user taps a reply button, picks a list row, or submits a WhatsApp Flow, read the selection from `message.raw.metadata` in your direct message handler.
 
 ```typescript
-bot.onNewMessage(/.*/, async (thread, message) => {
+bot.onDirectMessage(async (thread, message) => {
   const meta = (message.raw as any).metadata;
   if (meta?.interactiveType === "button_reply" || meta?.interactiveType === "list_reply") {
     // The id you set when sending the button/row
@@ -293,21 +295,23 @@ bot.onNewMessage(/.*/, async (thread, message) => {
 
 Start a chat with someone who hasn't messaged you yet.
 
-`openDM(userId)` is the standard Chat SDK method. Because one Zernio account = one channel, namespace the recipient as `"{accountId}:{recipient}"`. The recipient is a phone number in international format (WhatsApp, SMS, RCS, iMessage), an email address, a Slack member id, an X user id or username, or a Bluesky handle. `openDM` makes no network call. Every `post()` on that thread reads the account's platform once and starts (or reuses) the conversation with v2 `accountId` and `to` (`toUsername` for Bluesky and X usernames):
+Call `adapter.openDM("{accountId}:{recipient}")` on the Zernio adapter from the quick start. Chat SDK cannot infer the adapter from this recipient format. The recipient is a phone number in international format (WhatsApp, SMS, RCS, iMessage), an email address, a Slack member id, an X user id or username, or a Bluesky handle. `openDM` makes no network call. On the first send, the adapter looks up the account’s platform and caches it. Each call to `adapter.postMessage` starts or reuses the conversation with v2 `accountId` and `to` (`toUsername` for Bluesky and X usernames):
 
 - WhatsApp takes every field.
 - SMS takes text and up to 10 files, sent as `mediaUrls`.
 - RCS, iMessage, X, Bluesky, Slack and email take text only. A file, buttons, quick replies, a template or an interactive message throws a `ValidationError` naming the field, before anything is uploaded or sent.
 - Telegram, Instagram, Facebook, Reddit and the other platforms where v2 cannot start a conversation throw a `ValidationError`.
 
-To send files and cards outside WhatsApp and SMS, post on the thread `openConversation` returns, which carries the conversation id:
+For example, use the account ID of a connected SMS number to send a text.
 
 ```typescript
-const thread = await bot.openDM("507f1f77bcf86cd799439011:16505551234");
-await thread.post("Hi!"); // WhatsApp: the first message must be a template (see below)
+const threadId = await adapter.openDM("507f1f77bcf86cd799439011:16505551234");
+await adapter.postMessage(threadId, "Hi!");
 ```
 
-For WhatsApp you must open with an approved template (the 24h-window rule). `openConversation` sends it and returns the thread id of the conversation in one step. Template `params` fill the body variables in order; for header or button variables, send `components` yourself with `client.sendMessage({ accountId, to, template: { elements: [{ name, language, components }] } })`:
+For files and cards on other supported platforms, use the thread ID returned by `adapter.openConversation`.
+
+To start a WhatsApp conversation outside the 24-hour messaging window, use an approved template. `openConversation` sends it and returns the thread id of the conversation in one step. Template `params` fill the body variables in order; for header or button variables, send `components` yourself with `client.sendMessage({ accountId, to, template: { elements: [{ name, language, components }] } })`:
 
 ```typescript
 const threadId = await adapter.openConversation({
@@ -327,7 +331,7 @@ Stream AI responses with the post+edit pattern (works best on Telegram). `thread
 import { streamText } from "ai";
 import { openai } from "@ai-sdk/openai";
 
-bot.onNewMessage(/.*/, async (thread, message) => {
+bot.onDirectMessage(async (thread, message) => {
   const result = streamText({
     model: openai("gpt-4o"),
     prompt: message.text,
@@ -341,7 +345,7 @@ bot.onNewMessage(/.*/, async (thread, message) => {
 
 ## Receiving Reactions
 
-Reactions (WhatsApp and Telegram) route to `onReaction`, not `onNewMessage`, so a 👍 is never treated as an inbound message. Subscribe your webhook to `reaction.received` to receive them.
+WhatsApp and Telegram reactions go to `onReaction` separately from direct messages. Subscribe your webhook to `reaction.received` to receive them.
 
 ```typescript
 bot.onReaction(async (event) => {
@@ -362,7 +366,7 @@ bot.onReaction(async (event) => {
 Access the underlying platform through the raw message:
 
 ```typescript
-bot.onNewMessage(/.*/, async (thread, message) => {
+bot.onDirectMessage(async (thread, message) => {
   const raw = message.raw as any;
 
   // Check which platform the message came from
@@ -383,7 +387,7 @@ bot.onNewMessage(/.*/, async (thread, message) => {
 
 ## API Client
 
-The adapter exports a standalone API client for direct Zernio API calls:
+The adapter exports a standalone API client. In this example, `conversationId` is the `id` of a conversation in `data`, `messageId` is the `id` of a message in that conversation, and `fileBuffer` holds the JPEG bytes. Use a connected WhatsApp account’s `accountId` for the template send.
 
 ```typescript
 import { ZernioApiClient } from "@zernio/chat-sdk-adapter";
@@ -409,7 +413,7 @@ await client.sendTyping(conversationId);
 // Add reaction (messageId is the platform message id, as fetchMessages returns it in id)
 await client.addReaction({ conversationId, messageId, emoji: "👍" });
 
-// Upload media (still on v1 multipart)
+// Upload media (v2 upload session, presigned PUT, then completion)
 const { url, attachmentType } = await client.uploadMedia(fileBuffer, "image/jpeg", "photo.jpg");
 
 // Send, or start a conversation from a recipient (WhatsApp needs a template)
@@ -420,7 +424,7 @@ const sent = await client.sendMessage({
 });
 
 // WhatsApp rich sends: sendInteractive, sendLocation, sendContacts,
-// sendTemplate, reply — see "WhatsApp Rich Messages" above.
+// sendTemplate, reply. See "WhatsApp Rich Messages" above.
 ```
 
 ## Webhook Verification
