@@ -409,7 +409,7 @@ await client.sendTyping(conversationId);
 // Add reaction (messageId is the platform message id, as fetchMessages returns it in id)
 await client.addReaction({ conversationId, messageId, emoji: "👍" });
 
-// Upload media (still on v1 multipart)
+// Upload media (v2 upload session, presigned PUT, then completion)
 const { url, attachmentType } = await client.uploadMedia(fileBuffer, "image/jpeg", "photo.jpg");
 
 // Send, or start a conversation from a recipient (WhatsApp needs a template)
