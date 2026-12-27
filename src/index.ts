@@ -29,7 +29,7 @@ export { createZernioAdapter } from "./factory.js";
 export { ZernioFormatConverter } from "./format-converter.js";
 export { ZernioApiClient, DEFAULT_API_BASE_URL } from "./api-client.js";
 export { mapCardToZernioMessage } from "./card-mapper.js";
-export { verifyWebhookSignature, extractWebhookHeaders } from "./webhook.js";
+export { verifyWebhookSignature, verifyStandardWebhookSignature, extractWebhookHeaders } from "./webhook.js";
 
 // ─── Types ──────────────────────────────────────────────────────────────────
 

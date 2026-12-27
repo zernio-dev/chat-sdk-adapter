@@ -1,5 +1,16 @@
 # Changelog
 
+## 1.1.0 (2026-12-27)
+
+### Added
+
+- Receive v2 message, comment and reaction webhooks with Standard Webhooks verification and a five-minute timestamp tolerance. Legacy Zernio and Late signatures still work.
+- Suppress duplicate deliveries through Chat SDK state and retrieve signed, truncated messages from conversation history.
+
+### Fixed
+
+- Pass the adapter to Chat SDK so `onReaction` handlers receive both additions and removals.
+
 ## 1.0.1 (2026-12-11)
 
 ### Fixed

@@ -1,6 +1,6 @@
 {
   "name": "@zernio/chat-sdk-adapter",
-  "version": "1.0.1",
+  "version": "1.1.0",
   "description": "Official Zernio adapter for Chat SDK — build chatbots across Instagram, Facebook, Twitter/X, Telegram, WhatsApp, Bluesky, and Reddit through a single integration",
   "type": "module",
   "engines": {
@@ -47,6 +47,7 @@
   },
   "devDependencies": {
     "@chat-adapter/shared": "^4.23.0",
+    "@chat-adapter/state-memory": "^4.23.0",
     "@types/node": "^22.0.0",
     "@vitest/coverage-v8": "^4.1.2",
     "chat": "^4.23.0",

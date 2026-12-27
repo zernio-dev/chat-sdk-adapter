@@ -1,0 +1,109 @@
+{
+  "message": {
+    "id": "evt_1f19b048a73f43b3bac8c7d50aa049e5",
+    "type": "message.received",
+    "apiVersion": 2,
+    "createdAt": "2026-12-27T00:00:00.000Z",
+    "data": {
+      "zernioMessageId": "internal-whatsapp",
+      "conversation": {
+        "id": "bbbbbbbbbbbbbbbbbbbbbbbb",
+        "platformConversationId": "native-thread",
+        "participantId": "peer",
+        "contactId": null
+      },
+      "attribution": {
+        "automationId": null,
+        "workflowId": null,
+        "executionId": null,
+        "broadcastId": null,
+        "sequenceId": null
+      },
+      "metadata": {
+        "interactiveType": "list_reply",
+        "interactiveId": "blue"
+      },
+      "object": {
+        "id": "whatsapp:native",
+        "conversationId": "bbbbbbbbbbbbbbbbbbbbbbbb",
+        "accountId": "aaaaaaaaaaaaaaaaaaaaaaaa",
+        "platform": "whatsapp",
+        "direction": "incoming",
+        "message": "Hello 👋",
+        "senderId": "peer",
+        "senderName": "Sam",
+        "senderPhoneNumber": "+12025550114",
+        "createdAt": "2026-12-27T00:00:00.000Z",
+        "sentAt": "2026-12-27T00:00:00.000Z",
+        "sentVia": null,
+        "attachments": [
+          {
+            "type": "image",
+            "url": "https://example.test/image.jpg"
+          }
+        ]
+      }
+    }
+  },
+  "comment": {
+    "id": "evt_86d8997e52fb40b689db9699d2d52e37",
+    "type": "comment.received",
+    "apiVersion": 2,
+    "createdAt": "2026-12-27T00:00:00.000Z",
+    "data": {
+      "post": {
+        "id": null,
+        "platformPostId": "post:42",
+        "content": null,
+        "imageUrl": null,
+        "permalink": null
+      },
+      "object": {
+        "id": "aaaaaaaaaaaaaaaaaaaaaaaa:post%3A42:instagram%3Acomment",
+        "platformCommentId": "instagram:comment",
+        "message": "Nice!",
+        "createdTime": "2026-12-27T00:00:00.000Z",
+        "from": {
+          "id": "peer",
+          "name": "Sam",
+          "username": "sam",
+          "isOwner": false
+        },
+        "likeCount": 0,
+        "replyCount": 0,
+        "platform": "instagram",
+        "url": null,
+        "replies": [],
+        "isHidden": false,
+        "canReply": true,
+        "canDelete": true,
+        "canHide": true,
+        "canLike": false,
+        "canPin": false,
+        "isLiked": false,
+        "isPinned": false,
+        "parentId": null
+      }
+    }
+  },
+  "reaction": {
+    "id": "evt_031863a38ae44242bc321f804ff4984d",
+    "type": "reaction.received",
+    "apiVersion": 2,
+    "createdAt": "2026-12-27T00:00:00.000Z",
+    "data": {
+      "object": {
+        "id": "whatsapp%3Anative:peer",
+        "messageId": "whatsapp:native",
+        "conversationId": "bbbbbbbbbbbbbbbbbbbbbbbb",
+        "accountId": "aaaaaaaaaaaaaaaaaaaaaaaa",
+        "platform": "whatsapp",
+        "emoji": "👍",
+        "action": "added",
+        "senderId": "peer",
+        "senderName": "Sam",
+        "reactedAt": "2026-12-27T00:00:00.000Z"
+      }
+    }
+  }
+}
