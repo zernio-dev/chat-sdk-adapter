@@ -175,11 +175,11 @@ export class ZernioAdapter implements Adapter<ZernioThreadId, ZernioRawMessage> 
     switch (payload.type) {
       case "message.received": {
         const { object, metadata, zernioMessageId, conversation } = payload.data ?? {};
-        if (!object?.id || !object.accountId || !object.conversationId ||
+        if (!object?.accountId || !object.conversationId ||
             (conversation?.id && conversation.id !== object.conversationId)) return invalidWebhook();
         let resource: ZernioRestMessage | undefined = object;
         if (dataTruncated) {
-          if (!this.config.webhookSecret) return invalidWebhook();
+          if (!this.config.webhookSecret || !object.id) return invalidWebhook();
           if (await this.chat!.getState?.()?.get?.(this.eventKey(id))) return new Response("OK");
           try {
             resource = await recoverMessage(this.api, object);
@@ -189,8 +189,11 @@ export class ZernioAdapter implements Adapter<ZernioThreadId, ZernioRawMessage> 
           if (!resource) return new Response("Message unavailable", { status: 503 });
         }
         if (resource.direction === "outgoing") return new Response("OK");
-        if (resource.direction !== "incoming" || !resource.senderId) return invalidWebhook();
-        const message = this.restToRawMessage(resource);
+        if (resource.direction !== "incoming") return invalidWebhook();
+        const message = this.restToRawMessage({
+          ...resource,
+          sentAt: resource.sentAt || resource.createdAt || payload.createdAt,
+        });
         message.id = zernioMessageId || object.id;
         return this.dispatchMessage({ id, account: { id: object.accountId }, message, metadata }, options);
       }
@@ -198,17 +201,17 @@ export class ZernioAdapter implements Adapter<ZernioThreadId, ZernioRawMessage> 
         if (dataTruncated || typeof payload.data?.object?.id !== "string") return invalidWebhook();
         const result = commentOf(payload.data);
         if (!result) return invalidWebhook();
-        return this.dispatchComment({ id, account: { id: result.accountId }, comment: result.comment }, options);
+        return this.dispatchComment({ id, timestamp: payload.createdAt, account: { id: result.accountId }, comment: result.comment }, options);
       }
       case "reaction.received": {
         const obj = payload.data?.object;
-        if (dataTruncated || !obj?.accountId || !obj.conversationId || !obj.messageId || !obj.senderId ||
+        if (dataTruncated || !obj?.accountId || !obj.conversationId ||
             typeof obj.emoji !== "string" || !["added", "removed"].includes(obj.action)) return invalidWebhook();
         return this.dispatchReaction({
           id, account: { id: obj.accountId }, conversation: { id: obj.conversationId },
           reaction: {
             action: obj.action, emoji: obj.emoji, platformMessageId: obj.messageId,
-            sender: { id: obj.senderId, name: obj.senderName ?? undefined },
+            sender: { id: obj.senderId ?? "", name: obj.senderName ?? undefined },
           },
           raw: payload,
         }, options);
@@ -245,34 +248,46 @@ export class ZernioAdapter implements Adapter<ZernioThreadId, ZernioRawMessage> 
   }
 
   private async dispatchMessage(
-    { id, account, message, metadata }: Pick<ZernioWebhookPayload, "id" | "message" | "metadata"> & { account: { id: string } },
+    { id, account, message, metadata, timestamp }: Pick<ZernioWebhookPayload, "id" | "message" | "metadata"> & {
+      account: { id: string };
+      timestamp?: string;
+    },
     options?: WebhookOptions,
   ): Promise<Response> {
     if (!message || !account?.id || !message.conversationId) return invalidWebhook();
     if (message.direction !== "incoming") return new Response("OK");
-    if (!message.sender || !Array.isArray(message.attachments)) return invalidWebhook();
     if (id && !(await this.claimEvent(id))) return new Response("OK");
 
     const threadId = this.encodeThreadId({ accountId: account.id, conversationId: message.conversationId });
-    const raw = metadata ? { ...message, metadata } : message;
+    const raw: ZernioRawMessage = {
+      ...message,
+      id: message.id || message.platformMessageId || id,
+      sender: { ...message.sender, id: message.sender?.id ?? "" },
+      attachments: Array.isArray(message.attachments) ? message.attachments : [],
+      sentAt: message.sentAt || timestamp || new Date().toISOString(),
+      ...(metadata && { metadata }),
+    };
     this.chat!.processMessage(this, threadId, async () => this.parseMessage(raw), options);
     return new Response("OK");
   }
 
   private async dispatchComment(
-    { id, account, comment, post }: {
+    { id, account, comment, post, timestamp }: {
       id: string;
+      timestamp: string;
       account: { id: string };
       post?: ZernioCommentWebhookPayload["post"];
       comment: Pick<ZernioWebhookComment, "id" | "postId" | "platformPostId" | "platform" | "text" | "author" | "createdAt">;
     },
     options?: WebhookOptions,
   ): Promise<Response> {
-    if (!comment?.author || !comment.id) return invalidWebhook();
-    const postId = comment.postId ?? comment.platformPostId ?? post?.platformPostId;
-    if (!postId) return invalidWebhook();
+    if (!comment) return invalidWebhook();
+    // Native posts can have postId "" or null. With neither ID available,
+    // preserve the exact suffix 1.0.1 produced by interpolating postId.
+    const platformPostId = comment.platformPostId || post?.platformPostId;
+    const postId = !comment.postId && platformPostId ? platformPostId : comment.postId;
     return this.dispatchMessage({
-      id, account,
+      id, account, timestamp,
       message: {
         id: comment.id,
         conversationId: `comment:${postId}`,

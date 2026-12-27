@@ -9,7 +9,7 @@
 
 ### Fixed
 
-- Native posts now use `zernio:{accountId}:comment:{platformPostId}` in both webhook formats. Previously, legacy deliveries shared a single `comment:null` thread per account. Its state cannot be split automatically. Threads with a Zernio post ID keep their existing key.
+- Native posts now use `zernio:{accountId}:comment:{platformPostId}` in both webhook formats. An empty or null Zernio post ID falls back to the platform ID. If neither ID is available, the comment still reaches its original legacy thread. State from a shared thread cannot be split automatically. Threads with a Zernio post ID keep their existing key.
 - Accept empty comment author IDs and reject `thread.post()` on comment threads before sending anything. Use the comments API to reply.
 - Support Chat 4.x releases that lack a runtime `Message` class or atomic state inserts.
 - Pass the adapter to Chat SDK so `onReaction` handlers receive both additions and removals.

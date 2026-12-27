@@ -38,6 +38,7 @@ interface ReactionData {
 export type ResourceWebhook = {
   id: string;
   apiVersion: 2;
+  createdAt: string;
   dataTruncated?: boolean;
   test?: boolean;
 } & (
@@ -57,13 +58,13 @@ export function commentOf({ object, post }: CommentData) {
   } catch {
     return;
   }
-  if (!accountId || !post || !object.platformCommentId || typeof object.from?.id !== "string") return;
+  if (!accountId) return;
   return {
     accountId,
     comment: {
       id: object.platformCommentId,
-      postId: post.id,
-      platformPostId: post.platformPostId,
+      postId: post?.id,
+      platformPostId: post?.platformPostId,
       platform: object.platform,
       author: object.from,
       text: object.message,

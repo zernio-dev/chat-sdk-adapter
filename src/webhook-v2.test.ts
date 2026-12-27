@@ -192,6 +192,94 @@ describe("v2 deliveries through Chat SDK", () => {
     expect(release).toHaveBeenCalled();
   });
 
+  // Pair the fields emitted by the legacy builders with their v2 resource equivalents.
+  const legacyBase = { id: randomUUID(), account: { id: accountId }, timestamp: message.createdAt };
+  const author = { id: "peer" };
+  function commentCase(
+    name: string,
+    postId: string | null | undefined,
+    platformPostId: string | null | undefined,
+    suffix: string,
+    fields: {
+      id?: string | null;
+      author?: { id: string | null } | null;
+      text?: string | null;
+      createdAt?: string | null;
+    } = {},
+  ) {
+    const post = { id: postId, platformPostId };
+    const item = { id: "native", author, text: "Hi", createdAt: comment.createdAt, postId, platformPostId, ...fields };
+    const object = {
+      ...comment.data.object, id: [accountId, platformPostId, item.id].map(String).map(encodeURIComponent).join(":"),
+      platformCommentId: item.id, from: item.author, message: item.text, createdTime: item.createdAt,
+    };
+    return {
+      name, legacy: { ...legacyBase, event: comment.type, comment: item, post },
+      v2: { ...comment, data: { post, object } }, expected: `zernio:${accountId}:comment:${suffix}`,
+    };
+  }
+
+  function messageCase(name: string, fields: Record<string, unknown>) {
+    const object = { ...message.data.object, ...fields };
+    const item = {
+      id: message.data.zernioMessageId, platformMessageId: object.id, conversationId, direction: "incoming",
+      text: object.message, sender: { id: object.senderId, name: object.senderName },
+      attachments: object.attachments, sentAt: object.sentAt,
+    };
+    return {
+      name, legacy: { ...legacyBase, event: message.type, message: item },
+      v2: { ...message, data: { ...message.data, object } }, expected: thread,
+    };
+  }
+
+  function reactionCase(name: string, senderId: string, messageId: string) {
+    const object = { ...reaction.data.object, senderId, messageId, senderName: null, emoji: "", action: "removed" };
+    const item = { action: object.action, emoji: object.emoji, platformMessageId: messageId, sender: { id: senderId } };
+    return {
+      name, legacy: { ...legacyBase, event: reaction.type, reaction: item, conversation: { id: conversationId } },
+      v2: { ...reaction, data: { object } }, expected: thread,
+    };
+  }
+
+  it.each([
+    commentCase("Facebook and polling empty post ID", "", "fb:42", "fb:42"),
+    commentCase("null post ID", null, "ig:42", "ig:42"),
+    commentCase("Zernio post without platform ID", "published", "", "published"),
+    commentCase("empty post IDs", "", "", ""),
+    commentCase("null post IDs", null, null, "null"),
+    commentCase("omitted post IDs", undefined, undefined, "undefined"),
+    commentCase("missing platform comment ID", "", "fb:42", "fb:42", { id: null }),
+    commentCase("empty comment ID and null author ID", "", "fb:42", "fb:42", { id: "", author: { id: null } }),
+    commentCase("empty author, text and timestamp", null, "ig:42", "ig:42", { author: { id: "" }, text: "", createdAt: "" }),
+    commentCase("null author, text and timestamp", null, "ig:42", "ig:42", { author: null, text: null, createdAt: null }),
+    messageCase("null sender ID with no text or files", { senderId: null, message: "", attachments: [] }),
+    messageCase("Bluesky empty sender ID", { senderId: "", senderName: null }),
+    messageCase("Teams hosted content", { senderId: "", message: null, attachments: [{ type: "image", url: null }] }),
+    messageCase("empty native message ID", { id: "" }),
+    messageCase("null native message ID and attachments", { id: null, attachments: null, sentAt: null }),
+    messageCase("omitted attachments and timestamp", { attachments: undefined, sentAt: undefined }),
+    reactionCase("Telegram anonymous reaction", "", "123"),
+    reactionCase("WhatsApp removal without target or emoji", "peer", ""),
+  ])("delivers $name through both signed formats", async ({ legacy, v2, expected }) => {
+    for (const request of [signedLegacy(legacy), signed(v2)]) {
+      const { deliver, dm, react } = botForTest();
+      expect(await deliver(request)).toBe(200);
+      if (v2.type === "reaction.received") {
+        expect(react).toHaveBeenCalledOnce();
+        expect(react.mock.calls[0][0]).toMatchObject({ threadId: expected, added: false, rawEmoji: "" });
+      } else {
+        expect(dm).toHaveBeenCalledOnce();
+        const [target, incoming] = dm.mock.calls[0];
+        expect(target.id).toBe(expected);
+        expect(incoming.id).toBeTruthy();
+        expect(typeof incoming.author.userId).toBe("string");
+        expect(Array.isArray(incoming.attachments)).toBe(true);
+        expect(typeof incoming.text).toBe("string");
+        expect(Number.isFinite(incoming.metadata.dateSent.getTime())).toBe(true);
+      }
+    }
+  });
+
   it("acknowledges test, unrelated and outgoing events without dispatch", async () => {
     const { deliver, dm } = botForTest();
     const outgoing = structuredClone(message);
