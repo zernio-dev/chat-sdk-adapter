@@ -27,6 +27,12 @@ function signed<T extends { id: string }>(payload: T, offset = 0) {
   return new Request(url, { method: "POST", headers, body });
 }
 
+function signedLegacy(payload: object, header = "X-Zernio-Signature") {
+  const body = JSON.stringify(payload);
+  const signature = createHmac("sha256", secret).update(body).digest("hex");
+  return new Request(url, { method: "POST", body, headers: { [header]: signature } });
+}
+
 function botForTest(webhookSecret = secret) {
   const adapter = new ZernioAdapter({ apiKey: "unused", webhookSecret });
   const state = createMemoryState();
@@ -53,6 +59,7 @@ describe("v2 deliveries through Chat SDK", () => {
   it.each([
     "instagram", "facebook", "twitter", "telegram", "whatsapp", "bluesky", "reddit",
     "imessage", "sms", "rcs", "slack", "google", "microsoft", "imap", "line",
+    "tiktok", "wechat", "googlechat", "teams",
   ])("preserves %s thread, native and internal IDs, attachments and metadata", async (platform) => {
     const { dm, deliver, bot } = botForTest();
     const process = vi.spyOn(bot, "processMessage");
@@ -65,6 +72,21 @@ describe("v2 deliveries through Chat SDK", () => {
     expect(dm).toHaveBeenCalledOnce();
     const [target, incoming] = dm.mock.calls[0];
     expect(target.id).toBe(thread);
+    const legacy = botForTest();
+    const { object, zernioMessageId, metadata } = payload.data;
+    const event = {
+      id: randomUUID(), event: payload.type, account: { id: accountId, platform }, metadata,
+      message: {
+        id: zernioMessageId, platformMessageId: object.id, conversationId, platform,
+        text: object.message, direction: object.direction, sentAt: object.sentAt,
+        sender: { id: object.senderId, name: object.senderName, phoneNumber: object.senderPhoneNumber },
+        attachments: object.attachments, isRead: false,
+      },
+    };
+    expect(await legacy.deliver(signedLegacy(event))).toBe(200);
+    const [legacyThread, legacyMessage] = legacy.dm.mock.calls[0];
+    expect(legacyThread.id).toBe(target.id);
+    expect(legacyMessage.raw).toEqual(incoming.raw);
     expect(incoming).toMatchObject({
       id: payload.data.object.id, text: "Hello 👋", author: { userId: "peer", fullName: "Sam" },
       raw: { id: payload.data.zernioMessageId, platform, metadata: message.data.metadata,
@@ -72,46 +94,102 @@ describe("v2 deliveries through Chat SDK", () => {
     });
   });
 
-  it.each([null, "post"])("routes comments with Zernio post ID %s", async (postId) => {
-    const { dm, deliver } = botForTest();
-    const payload = { ...comment, data: { ...comment.data, post: { ...comment.data.post, id: postId } } };
-    expect(await deliver(signed(payload))).toBe(200);
-    expect(await deliver(signed(payload))).toBe(200);
-    expect(dm).toHaveBeenCalledOnce();
-    const [target, incoming] = dm.mock.calls[0];
-    expect(target.id).toBe(`zernio:${accountId}:comment:${postId ?? "post:42"}`);
-    expect(incoming).toMatchObject({ id: "instagram:comment", text: "Nice!", author: { userName: "sam" } });
-    expect(incoming.metadata.dateSent.toISOString()).toBe(comment.data.object.createdTime);
+  it.each([
+    "instagram", "facebook", "youtube", "twitter", "reddit", "threads", "bluesky", "linkedin", "tiktok",
+  ])("keeps legacy and v2 %s comments on the same per-post threads", async (platform) => {
+    const legacy = botForTest();
+    const v2 = botForTest();
+    const fetch = vi.fn();
+    vi.stubGlobal("fetch", fetch);
+
+    for (const [index, postId] of [null, null, "published"].entries()) {
+      const platformPostId = `post:${index}`;
+      const id = `${platform}:comment:${index}`;
+      const author = { id: index === 0 ? "" : "peer", username: "sam" };
+      const post = { id: postId, platformPostId };
+      const eventId = randomUUID();
+      const object = {
+        ...comment.data.object, platform, from: author, platformCommentId: id,
+        id: [accountId, platformPostId, id].map(encodeURIComponent).join(":"),
+      };
+      const first = {
+        id: eventId, event: "comment.received", account: { id: accountId, platform }, post,
+        comment: { id, platform, author, postId, platformPostId, text: object.message, createdAt: object.createdTime },
+      };
+      const second = { ...comment, id: `evt_${eventId.replaceAll("-", "")}`, data: { post, object } };
+      expect(await legacy.deliver(signedLegacy(first))).toBe(200);
+      expect(await v2.deliver(signed(second))).toBe(200);
+      expect(await legacy.deliver(signed(second))).toBe(200);
+      for (const client of [legacy, v2]) {
+        expect(client.dm).toHaveBeenCalledTimes(index + 1);
+        const [target, incoming] = client.dm.mock.calls[index];
+        expect(target.id).toBe(`zernio:${accountId}:comment:${postId ?? platformPostId}`);
+        expect(incoming).toMatchObject({ id, text: "Nice!", author: { userName: "sam", userId: author.id } });
+        expect(incoming.metadata.dateSent.toISOString()).toBe(object.createdTime);
+        await expect(target.post("Reply")).rejects.toThrow(/comments API/);
+      }
+    }
+    expect(fetch).not.toHaveBeenCalled();
   });
 
-  it("reaches onReaction once per event, including removal on the same resource", async () => {
+  it.each([
+    "whatsapp", "telegram", "facebook", "instagram", "slack", "imessage", "tiktok",
+  ])("dispatches %s reactions and removals on the same legacy and v2 thread", async (platform) => {
     const { deliver, react, dm } = botForTest();
-    const removed = structuredClone(reaction);
+    const legacy = botForTest();
+    const added = structuredClone(reaction);
+    added.data.object.platform = platform;
+    added.data.object.messageId = `${platform}:native`;
+    const removed = structuredClone(added);
     removed.id = "evt_removed";
     removed.data.object.emoji = "";
     removed.data.object.action = "removed";
-    for (const payload of [reaction, reaction, removed, removed]) expect(await deliver(signed(payload))).toBe(200);
+    for (const payload of [added, removed]) {
+      const { action, messageId, emoji, senderId } = payload.data.object;
+      expect(await legacy.deliver(signedLegacy({
+        id: randomUUID(), event: payload.type, account: { id: accountId, platform }, conversation: { id: conversationId },
+        reaction: { action, platformMessageId: messageId, emoji, sender: { id: senderId } },
+      }))).toBe(200);
+      expect(await deliver(signed(payload))).toBe(200);
+      expect(await deliver(signed(payload))).toBe(200);
+      for (const handler of [react, legacy.react]) {
+        expect(handler.mock.calls.at(-1)?.[0]).toMatchObject({
+          threadId: thread, added: action === "added", rawEmoji: emoji, messageId, user: { userId: senderId },
+        });
+      }
+    }
     expect(react).toHaveBeenCalledTimes(2);
-    expect(react.mock.calls[0][0]).toMatchObject({
-      threadId: thread, added: true, rawEmoji: "👍", messageId: "whatsapp:native", user: { userId: "peer" },
-    });
-    expect(react.mock.calls[1][0]).toMatchObject({ added: false, rawEmoji: "" });
+    expect(legacy.react).toHaveBeenCalledTimes(2);
     expect(dm).not.toHaveBeenCalled();
   });
 
   it.each(["X-Zernio-Signature", "X-Late-Signature"])("deduplicates %s and v2 deliveries of one event", async (header) => {
     const { deliver, react } = botForTest();
     const id = randomUUID();
-    const body = JSON.stringify({
+    const legacy = () => signedLegacy({
       event: "reaction.received", id, account: { id: accountId }, conversation: { id: conversationId },
       reaction: { action: "added", emoji: "👍", platformMessageId: "whatsapp:native", sender: { id: "peer" } },
-    });
-    const signature = createHmac("sha256", secret).update(body).digest("hex");
-    const legacy = () => new Request(url, { method: "POST", body, headers: { [header]: signature } });
+    }, header);
     expect(await deliver(legacy())).toBe(200);
     expect(await deliver(legacy())).toBe(200);
     expect(await deliver(signed({ ...reaction, id: "evt_" + id.replaceAll("-", "") }))).toBe(200);
     expect(react).toHaveBeenCalledOnce();
+  });
+
+  it("uses a lock and cache on state adapters without setIfNotExists", async () => {
+    const { state, react, deliver } = botForTest();
+    Object.defineProperty(state, "setIfNotExists", { value: undefined });
+    const release = vi.spyOn(state, "releaseLock");
+    const id = randomUUID();
+    const payload = {
+      event: "reaction.received", id, account: { id: accountId }, conversation: { id: conversationId },
+      reaction: { action: "added", emoji: "👍", platformMessageId: "whatsapp:native", sender: { id: "peer" } },
+    };
+    const legacy = () => deliver(signedLegacy(payload));
+    expect(await Promise.all([legacy(), legacy()])).toEqual([200, 200]);
+    expect(await deliver(signed({ ...reaction, id: "evt_" + id.replaceAll("-", "") }))).toBe(200);
+    expect(react).toHaveBeenCalledOnce();
+    expect(release).toHaveBeenCalled();
   });
 
   it("acknowledges test, unrelated and outgoing events without dispatch", async () => {

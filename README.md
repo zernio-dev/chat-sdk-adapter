@@ -135,7 +135,7 @@ Thread IDs follow the format `zernio:{accountId}:{conversationId}`:
 
 - `accountId`: The Zernio social account ID (which platform account received the message)
 - `conversationId`: The Zernio conversation ID (the specific DM thread)
-- For comments: `zernio:{accountId}:comment:{postId}`
+- For comments, the thread is `zernio:{accountId}:comment:{postId}`. When the post has no Zernio ID, both webhook formats use `platformPostId` in its place.
 
 ```typescript
 import { ZernioAdapter } from "@zernio/chat-sdk-adapter";
@@ -272,12 +272,14 @@ await client.reply({ conversationId, replyTo: "wamid.HBg...", message: "Thanks, 
 
 ## Inbound Interactive Replies
 
-When a user taps a reply button, picks a list row, or submits a WhatsApp Flow, read the selection from `message.raw.metadata` in your direct message handler.
+Read WhatsApp selections from `message.raw.metadata` in your direct message handler. Template quick replies carry `buttonPayload`. Interactive buttons and list rows carry `interactiveId`.
 
 ```typescript
 bot.onDirectMessage(async (thread, message) => {
   const meta = (message.raw as any).metadata;
-  if (meta?.interactiveType === "button_reply" || meta?.interactiveType === "list_reply") {
+  if (meta?.buttonPayload) {
+    await thread.post(`You picked: ${meta.buttonPayload}`);
+  } else if (meta?.interactiveType === "button_reply" || meta?.interactiveType === "list_reply") {
     // The id you set when sending the button/row
     await thread.post(`You picked: ${meta.interactiveId}`);
   }

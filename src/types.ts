@@ -174,7 +174,7 @@ export interface ZernioCommentAuthor {
 /** Comment data from the comment.received webhook payload. */
 export interface ZernioWebhookComment {
   id: string;
-  postId: string;
+  postId: string | null;
   platformPostId: string;
   platform: string;
   text: string;
@@ -216,7 +216,7 @@ export interface ZernioCommentWebhookPayload {
   event: "comment.received";
   timestamp: string;
   comment: ZernioWebhookComment;
-  post: { id: string; platformPostId: string };
+  post: { id: string | null; platformPostId: string };
   account: { id: string; platform: string; username: string };
 }
 

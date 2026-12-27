@@ -10,9 +10,11 @@
  * Channel ID: accountId (one social account = one channel)
  */
 
+import * as ChatSDK from "chat";
 import {
   ConsoleLogger,
-  Message,
+  type Message,
+  type MessageData,
   defaultEmojiResolver,
   type Adapter,
   type AdapterPostableMessage,
@@ -60,6 +62,7 @@ const THREAD_PREFIX = "zernio";
 const ZERNIO_CONVERSATION_ID = /^[a-f0-9]{24}$/i;
 
 const MAX_MESSAGES_PAGE = 100;
+const EVENT_TTL_MS = 72 * 60 * 60 * 1000;
 
 function invalidWebhook(): Response {
   return new Response("Invalid webhook payload", { status: 400 });
@@ -177,7 +180,7 @@ export class ZernioAdapter implements Adapter<ZernioThreadId, ZernioRawMessage> 
         let resource: ZernioRestMessage | undefined = object;
         if (dataTruncated) {
           if (!this.config.webhookSecret) return invalidWebhook();
-          if (await this.chat!.getState().get(this.eventKey(id))) return new Response("OK");
+          if (await this.chat!.getState?.()?.get?.(this.eventKey(id))) return new Response("OK");
           try {
             resource = await recoverMessage(this.api, object);
           } catch {
@@ -222,8 +225,23 @@ export class ZernioAdapter implements Adapter<ZernioThreadId, ZernioRawMessage> 
     return `zernio:webhook:${key}`;
   }
 
-  private claimEvent(id: string): Promise<boolean> {
-    return this.chat!.getState().setIfNotExists(this.eventKey(id), true, 72 * 60 * 60 * 1000);
+  private async claimEvent(id: string): Promise<boolean> {
+    const state = this.chat!.getState?.();
+    const key = this.eventKey(id);
+    if (state?.setIfNotExists) return state.setIfNotExists(key, true, EVENT_TTL_MS);
+
+    // Chat 4.0 through 4.16 expose locks and get/set, but no atomic cache insert.
+    // Custom Chat implementations without state still receive legacy deliveries.
+    if (!state?.acquireLock || !state.releaseLock || !state.get || !state.set) return true;
+    const lock = await state.acquireLock(`${key}:claim`, 10_000);
+    if (!lock) return false;
+    try {
+      if (await state.get(key)) return false;
+      await state.set(key, true, EVENT_TTL_MS);
+      return true;
+    } finally {
+      await state.releaseLock(lock);
+    }
   }
 
   private async dispatchMessage(
@@ -242,19 +260,22 @@ export class ZernioAdapter implements Adapter<ZernioThreadId, ZernioRawMessage> 
   }
 
   private async dispatchComment(
-    { id, account, comment }: {
+    { id, account, comment, post }: {
       id: string;
       account: { id: string };
-      comment: Pick<ZernioWebhookComment, "id" | "postId" | "platform" | "text" | "author" | "createdAt">;
+      post?: ZernioCommentWebhookPayload["post"];
+      comment: Pick<ZernioWebhookComment, "id" | "postId" | "platformPostId" | "platform" | "text" | "author" | "createdAt">;
     },
     options?: WebhookOptions,
   ): Promise<Response> {
     if (!comment?.author || !comment.id) return invalidWebhook();
+    const postId = comment.postId ?? comment.platformPostId ?? post?.platformPostId;
+    if (!postId) return invalidWebhook();
     return this.dispatchMessage({
       id, account,
       message: {
         id: comment.id,
-        conversationId: `comment:${comment.postId}`,
+        conversationId: `comment:${postId}`,
         platform: comment.platform,
         platformMessageId: comment.id,
         direction: "incoming",
@@ -348,7 +369,7 @@ export class ZernioAdapter implements Adapter<ZernioThreadId, ZernioRawMessage> 
   parseMessage(raw: ZernioRawMessage): Message<ZernioRawMessage> {
     const text = raw.text ?? "";
 
-    return new Message<ZernioRawMessage>({
+    const data: MessageData<ZernioRawMessage> = {
       // The platform-native id, not the Zernio internal id: message ops
       // (reactions, edit, delete) send this id to the Zernio API, which
       // forwards it verbatim to the platform. The internal id made every such
@@ -380,7 +401,11 @@ export class ZernioAdapter implements Adapter<ZernioThreadId, ZernioRawMessage> 
             : ("file" as const),
         url: att.url,
       })),
-    });
+    };
+    // Early Chat 4.x exports Message only as an interface. A named runtime
+    // import would prevent the entire adapter from loading on those releases.
+    if (typeof ChatSDK.Message === "function") return new ChatSDK.Message(data);
+    return data as Message<ZernioRawMessage>;
   }
 
   // ─── Messaging ────────────────────────────────────────────────────────────
@@ -482,6 +507,9 @@ export class ZernioAdapter implements Adapter<ZernioThreadId, ZernioRawMessage> 
 
   private async sendTargetOf(thread: ZernioThreadId): Promise<{ target: ZernioSendTarget; recipientPlatform?: string }> {
     const { accountId, conversationId } = thread;
+    if (conversationId.startsWith("comment:")) {
+      throw new ValidationError("zernio", "Cannot reply to a comment with thread.post(). Use the Zernio comments API with the post and comment IDs.");
+    }
     if (ZERNIO_CONVERSATION_ID.test(conversationId)) return { target: { conversationId } };
     const platform = await this.accountPlatformOf(accountId);
     return { target: recipientTargetOf({ platform, accountId, recipient: conversationId }), recipientPlatform: platform };

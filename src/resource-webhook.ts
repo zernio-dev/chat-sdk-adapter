@@ -57,13 +57,13 @@ export function commentOf({ object, post }: CommentData) {
   } catch {
     return;
   }
-  const postId = post?.id || post?.platformPostId;
-  if (!accountId || !postId || !object.platformCommentId || !object.from?.id) return;
+  if (!accountId || !post || !object.platformCommentId || typeof object.from?.id !== "string") return;
   return {
     accountId,
     comment: {
       id: object.platformCommentId,
-      postId,
+      postId: post.id,
+      platformPostId: post.platformPostId,
       platform: object.platform,
       author: object.from,
       text: object.message,

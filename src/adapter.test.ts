@@ -284,7 +284,6 @@ describe("handleWebhook", () => {
   beforeEach(() => {
     adapter = new ZernioAdapter(TEST_CONFIG);
     mockChat = {
-      getState: () => ({ setIfNotExists: async () => true }),
       getLogger: () => ({
         info: vi.fn(),
         warn: vi.fn(),
