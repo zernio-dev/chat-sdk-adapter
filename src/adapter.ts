@@ -10,9 +10,11 @@
  * Channel ID: accountId (one social account = one channel)
  */
 
+import * as ChatSDK from "chat";
 import {
   ConsoleLogger,
-  Message,
+  type Message,
+  type MessageData,
   defaultEmojiResolver,
   type Adapter,
   type AdapterPostableMessage,
@@ -37,7 +39,8 @@ import { DEFAULT_API_BASE_URL, ZernioApiClient } from "./api-client.js";
 import { ZernioFormatConverter } from "./format-converter.js";
 import { mapCardToZernioMessage } from "./card-mapper.js";
 import { assertRecipientSendFields, recipientTargetOf, sendsFilesAsMediaUrls } from "./recipient-send.js";
-import { verifyWebhookSignature, extractWebhookHeaders } from "./webhook.js";
+import { commentOf, recoverMessage, type ResourceWebhook } from "./resource-webhook.js";
+import { hasStandardHeaders, verifyStandardWebhookSignature, verifyWebhookSignature, extractWebhookHeaders } from "./webhook.js";
 import type {
   ZernioAttachment,
   ZernioConfig,
@@ -48,6 +51,7 @@ import type {
   ZernioThreadId,
   ZernioWebhookPayload,
   ZernioCommentWebhookPayload,
+  ZernioWebhookComment,
   ZernioReactionWebhookPayload,
   WhatsAppTemplate,
 } from "./types.js";
@@ -58,6 +62,11 @@ const THREAD_PREFIX = "zernio";
 const ZERNIO_CONVERSATION_ID = /^[a-f0-9]{24}$/i;
 
 const MAX_MESSAGES_PAGE = 100;
+const EVENT_TTL_MS = 72 * 60 * 60 * 1000;
+
+function invalidWebhook(): Response {
+  return new Response("Invalid webhook payload", { status: 400 });
+}
 
 function whatsAppTemplateOf({ name, language, params }: { name: string; language: string; params?: string[] }): WhatsAppTemplate {
   if (!params?.length) return { name, language };
@@ -118,175 +127,201 @@ export class ZernioAdapter implements Adapter<ZernioThreadId, ZernioRawMessage> 
 
   // ─── Webhook Handling ───────────────────────────────────────────────────────
 
-  /**
-   * Handle an incoming Zernio webhook request.
-   *
-   * Flow:
-   * 1. Read body as raw text (for signature verification)
-   * 2. Verify HMAC-SHA256 signature if webhookSecret is configured
-   * 3. Parse the JSON payload
-   * 4. Filter: only process message.received events with direction=incoming
-   * 5. Call chat.processMessage() which handles waitUntil internally
-   * 6. Return a fast 200 OK
-   */
-  async handleWebhook(
-    request: Request,
-    options?: WebhookOptions,
-  ): Promise<Response> {
-    // Read body as raw text first to preserve exact bytes for signature verification
-    const rawBody = await request.text();
-
-    // Verify signature if a webhook secret is configured
-    if (!this.config.webhookSecret) {
-      this.logger.warn(
-        "No webhookSecret configured. Webhook payloads are not being verified. " +
-        "Set ZERNIO_WEBHOOK_SECRET to enable HMAC-SHA256 signature verification.",
-      );
-    }
-    if (this.config.webhookSecret) {
-      const { signature } = extractWebhookHeaders(request);
-      if (!signature || !verifyWebhookSignature(rawBody, signature, this.config.webhookSecret)) {
-        this.logger.warn("Webhook signature verification failed");
-        return new Response("Invalid signature", { status: 401 });
-      }
+  async handleWebhook(request: Request, options?: WebhookOptions): Promise<Response> {
+    const body = new Uint8Array(await request.arrayBuffer());
+    const standard = hasStandardHeaders(request.headers);
+    const secret = this.config.webhookSecret;
+    if (!secret) {
+      this.logger.warn("No webhookSecret configured. Webhook payloads are not being verified.");
+    } else {
+      const valid = standard
+        ? verifyStandardWebhookSignature(body, request.headers, secret)
+        : verifyWebhookSignature(body, extractWebhookHeaders(request).signature ?? "", secret);
+      if (!valid) return new Response("Invalid signature", { status: 401 });
     }
 
-    // Parse the webhook payload
-    let payload: Record<string, any>;
+    let payload: ResourceWebhook | ZernioWebhookPayload | ZernioCommentWebhookPayload | ZernioReactionWebhookPayload;
     try {
-      payload = JSON.parse(rawBody);
+      payload = JSON.parse(new TextDecoder("utf-8", { fatal: true }).decode(body));
     } catch {
       return new Response("Invalid JSON", { status: 400 });
     }
+    if (!payload || typeof payload !== "object" || Array.isArray(payload)) return invalidWebhook();
+    if (payload.id != null && typeof payload.id !== "string") return invalidWebhook();
+    if (!this.chat) return new Response("Adapter not initialized", { status: 500 });
 
-    if (!this.chat) {
-      this.logger.error("Adapter not initialized: chat instance is null");
-      return new Response("Adapter not initialized", { status: 500 });
+    if ("apiVersion" in payload) {
+      if (payload.apiVersion !== 2 || !standard || !payload.type || !payload.id) return invalidWebhook();
+      if (payload.id !== request.headers.get("webhook-id")) return invalidWebhook();
+      return this.handleResourceWebhook(payload, options);
     }
+    if (standard) return invalidWebhook();
 
-    // Route based on event type
-    if (payload.event === "message.received") {
-      return this.handleMessageReceived(payload as ZernioWebhookPayload, options);
+    switch (payload.event) {
+      case "message.received":
+        return this.dispatchMessage(payload, options);
+      case "comment.received":
+        return this.dispatchComment(payload, options);
+      case "reaction.received":
+        return this.dispatchReaction({ ...payload, raw: payload }, options);
+      default:
+        return new Response("OK");
     }
-
-    if (payload.event === "comment.received") {
-      return this.handleCommentReceived(payload as ZernioCommentWebhookPayload, options);
-    }
-
-    if (payload.event === "reaction.received") {
-      return this.handleReactionReceived(payload as ZernioReactionWebhookPayload, options);
-    }
-
-    // Unhandled event type, acknowledge receipt. (Call lifecycle + message
-    // delivery-status events are intentionally NOT handled here: they aren't Chat
-    // SDK concepts. Subscribe to them with your own Zernio webhook handler.)
-    return new Response("OK", { status: 200 });
   }
 
-  /**
-   * Handle a message.received webhook event.
-   * Filters out outgoing messages to prevent echo loops.
-   */
-  private handleMessageReceived(
-    payload: ZernioWebhookPayload,
-    options?: WebhookOptions,
-  ): Response {
-    // Skip outgoing messages to prevent infinite loops (bot's own replies echoed back)
-    if (payload.message.direction !== "incoming") {
-      return new Response("OK", { status: 200 });
+  private async handleResourceWebhook(payload: ResourceWebhook, options?: WebhookOptions): Promise<Response> {
+    if (payload.test) return new Response("OK");
+    const { id, dataTruncated } = payload;
+    switch (payload.type) {
+      case "message.received": {
+        const { object, metadata, zernioMessageId, conversation } = payload.data ?? {};
+        if (!object?.accountId || !object.conversationId ||
+            (conversation?.id && conversation.id !== object.conversationId)) return invalidWebhook();
+        let resource: ZernioRestMessage | undefined = object;
+        if (dataTruncated) {
+          if (!this.config.webhookSecret || !object.id) return invalidWebhook();
+          if (await this.chat!.getState?.()?.get?.(this.eventKey(id))) return new Response("OK");
+          try {
+            resource = await recoverMessage(this.api, object);
+          } catch {
+            return new Response("Could not retrieve message", { status: 503 });
+          }
+          if (!resource) return new Response("Message unavailable", { status: 503 });
+        }
+        if (resource.direction === "outgoing") return new Response("OK");
+        if (resource.direction !== "incoming") return invalidWebhook();
+        const message = this.restToRawMessage({
+          ...resource,
+          sentAt: resource.sentAt || resource.createdAt || payload.createdAt,
+        });
+        message.id = zernioMessageId || object.id;
+        return this.dispatchMessage({ id, account: { id: object.accountId }, message, metadata }, options);
+      }
+      case "comment.received": {
+        if (dataTruncated || typeof payload.data?.object?.id !== "string") return invalidWebhook();
+        const result = commentOf(payload.data);
+        if (!result) return invalidWebhook();
+        return this.dispatchComment({ id, timestamp: payload.createdAt, account: { id: result.accountId }, comment: result.comment }, options);
+      }
+      case "reaction.received": {
+        const obj = payload.data?.object;
+        if (dataTruncated || !obj?.accountId || !obj.conversationId ||
+            typeof obj.emoji !== "string" || !["added", "removed"].includes(obj.action)) return invalidWebhook();
+        return this.dispatchReaction({
+          id, account: { id: obj.accountId }, conversation: { id: obj.conversationId },
+          reaction: {
+            action: obj.action, emoji: obj.emoji, platformMessageId: obj.messageId,
+            sender: { id: obj.senderId ?? "", name: obj.senderName ?? undefined },
+          },
+          raw: payload,
+        }, options);
+      }
+      default:
+        return new Response("OK");
     }
+  }
 
-    const threadId = this.encodeThreadId({
-      accountId: payload.account.id,
-      conversationId: payload.message.conversationId,
-    });
+  // Retries are re-signed. The v2 builder prefixes the legacy event UUID and
+  // removes hyphens, so both subscriptions can share one atomic claim.
+  private eventKey(id: string): string {
+    const key = id.startsWith("evt_") ? id : `evt_${id.replaceAll("-", "")}`;
+    return `zernio:webhook:${key}`;
+  }
 
-    // Copy the envelope metadata (interactive reply, ad referral, quoted-message
-    // context) onto the raw message so handlers can read it off message.raw.metadata.
-    const rawMessage: ZernioRawMessage = payload.metadata
-      ? { ...payload.message, metadata: payload.metadata }
-      : payload.message;
+  private async claimEvent(id: string): Promise<boolean> {
+    const state = this.chat!.getState?.();
+    const key = this.eventKey(id);
+    if (state?.setIfNotExists) return state.setIfNotExists(key, true, EVENT_TTL_MS);
 
-    const factory = async (): Promise<Message<ZernioRawMessage>> => {
-      return this.parseMessage(rawMessage);
+    // Chat 4.0 through 4.16 expose locks and get/set, but no atomic cache insert.
+    // Custom Chat implementations without state still receive legacy deliveries.
+    if (!state?.acquireLock || !state.releaseLock || !state.get || !state.set) return true;
+    const lock = await state.acquireLock(`${key}:claim`, 10_000);
+    if (!lock) return false;
+    try {
+      if (await state.get(key)) return false;
+      await state.set(key, true, EVENT_TTL_MS);
+      return true;
+    } finally {
+      await state.releaseLock(lock);
+    }
+  }
+
+  private async dispatchMessage(
+    { id, account, message, metadata, timestamp }: Pick<ZernioWebhookPayload, "id" | "message" | "metadata"> & {
+      account: { id: string };
+      timestamp?: string;
+    },
+    options?: WebhookOptions,
+  ): Promise<Response> {
+    if (!message || !account?.id || !message.conversationId) return invalidWebhook();
+    if (message.direction !== "incoming") return new Response("OK");
+    if (id && !(await this.claimEvent(id))) return new Response("OK");
+
+    const threadId = this.encodeThreadId({ accountId: account.id, conversationId: message.conversationId });
+    const raw: ZernioRawMessage = {
+      ...message,
+      id: message.id || message.platformMessageId || id,
+      sender: { ...message.sender, id: message.sender?.id ?? "" },
+      attachments: Array.isArray(message.attachments) ? message.attachments : [],
+      sentAt: message.sentAt || timestamp || new Date().toISOString(),
+      ...(metadata && { metadata }),
     };
-
-    this.chat!.processMessage(this, threadId, factory, options);
-    return new Response("OK", { status: 200 });
+    this.chat!.processMessage(this, threadId, async () => this.parseMessage(raw), options);
+    return new Response("OK");
   }
 
-  /**
-   * Handle a comment.received webhook event.
-   * Routes post comments through chat-sdk handlers using a comment-specific thread ID.
-   * Thread ID format: "zernio:{accountId}:comment:{postId}"
-   */
-  private handleCommentReceived(
-    payload: ZernioCommentWebhookPayload,
+  private async dispatchComment(
+    { id, account, comment, post, timestamp }: {
+      id: string;
+      timestamp: string;
+      account: { id: string };
+      post?: ZernioCommentWebhookPayload["post"];
+      comment: Pick<ZernioWebhookComment, "id" | "postId" | "platformPostId" | "platform" | "text" | "author" | "createdAt">;
+    },
     options?: WebhookOptions,
-  ): Response {
-    const threadId = this.encodeThreadId({
-      accountId: payload.account.id,
-      conversationId: `comment:${payload.comment.postId}`,
-    });
-
-    const factory = async (): Promise<Message<ZernioRawMessage>> => {
-      // Map comment data to a ZernioRawMessage-compatible shape
-      const syntheticMessage: ZernioRawMessage = {
-        id: payload.comment.id,
-        conversationId: `comment:${payload.comment.postId}`,
-        platform: payload.comment.platform,
-        platformMessageId: payload.comment.id,
+  ): Promise<Response> {
+    if (!comment) return invalidWebhook();
+    // Native posts can have postId "" or null. With neither ID available,
+    // preserve the exact suffix 1.0.1 produced by interpolating postId.
+    const platformPostId = comment.platformPostId || post?.platformPostId;
+    const postId = !comment.postId && platformPostId ? platformPostId : comment.postId;
+    return this.dispatchMessage({
+      id, account, timestamp,
+      message: {
+        id: comment.id,
+        conversationId: `comment:${postId}`,
+        platform: comment.platform,
+        platformMessageId: comment.id,
         direction: "incoming",
-        text: payload.comment.text,
+        text: comment.text,
         attachments: [],
-        sender: {
-          id: payload.comment.author.id,
-          name: payload.comment.author.name,
-          username: payload.comment.author.username,
-          picture: payload.comment.author.picture,
-        },
-        sentAt: payload.comment.createdAt,
+        sender: comment.author,
+        sentAt: comment.createdAt,
         isRead: false,
-      };
-      return this.parseMessage(syntheticMessage);
-    };
-
-    this.chat!.processMessage(this, threadId, factory, options);
-    return new Response("OK", { status: 200 });
+      },
+    }, options);
   }
 
-  /**
-   * Handle a reaction.received webhook event.
-   *
-   * Routes to chat-sdk's reaction dispatch (`onReaction`) instead of the message
-   * pipeline. Previously Zernio delivered reactions as message.received with the
-   * emoji as the text, so a 👍 looked like an inbound DM (GitHub issue: onReaction
-   * never fired). The raw platform emoji is normalized to an EmojiValue via the
-   * default resolver's unicode path (WhatsApp/Telegram reactions are unicode, the
-   * same shape as Google Chat / Discord).
-   */
-  private handleReactionReceived(
-    payload: ZernioReactionWebhookPayload,
+  private async dispatchReaction(
+    { id, account, conversation, reaction, raw }: {
+      id: string;
+      account: { id: string };
+      conversation: { id: string };
+      reaction: Omit<ZernioReactionWebhookPayload["reaction"], "reactedAt">;
+      raw: ZernioReactionWebhookPayload | ResourceWebhook;
+    },
     options?: WebhookOptions,
-  ): Response {
-    const { reaction } = payload;
-    const threadId = this.encodeThreadId({
-      accountId: payload.account.id,
-      conversationId: payload.conversation.id,
-    });
-
-    // chat-sdk requires an EmojiValue. fromGChat normalizes a raw unicode emoji
-    // (e.g. "👍" -> thumbs_up) and falls back to a raw EmojiValue when unknown.
-    const emojiValue = defaultEmojiResolver.fromGChat(reaction.emoji);
-
+  ): Promise<Response> {
+    if (!account?.id || !conversation?.id || !reaction?.sender) return invalidWebhook();
+    if (id && !(await this.claimEvent(id))) return new Response("OK");
+    const threadId = this.encodeThreadId({ accountId: account.id, conversationId: conversation.id });
     this.chat!.processReaction(
       {
+        adapter: this,
         added: reaction.action === "added",
-        emoji: emojiValue,
+        emoji: defaultEmojiResolver.fromGChat(reaction.emoji),
         rawEmoji: reaction.emoji,
-        // The message that was reacted to: the platform-native id, consistent
-        // with Message.id everywhere else in the adapter, so handlers can pass
-        // it straight back to addReaction/editMessage/deleteMessage (issue #9).
         messageId: reaction.platformMessageId || reaction.messageId || "",
         threadId,
         user: {
@@ -296,11 +331,11 @@ export class ZernioAdapter implements Adapter<ZernioThreadId, ZernioRawMessage> 
           isBot: false,
           isMe: false,
         },
-        raw: payload,
+        raw,
       },
       options,
     );
-    return new Response("OK", { status: 200 });
+    return new Response("OK");
   }
 
   // ─── Thread ID Encoding ───────────────────────────────────────────────────
@@ -349,7 +384,7 @@ export class ZernioAdapter implements Adapter<ZernioThreadId, ZernioRawMessage> 
   parseMessage(raw: ZernioRawMessage): Message<ZernioRawMessage> {
     const text = raw.text ?? "";
 
-    return new Message<ZernioRawMessage>({
+    const data: MessageData<ZernioRawMessage> = {
       // The platform-native id, not the Zernio internal id: message ops
       // (reactions, edit, delete) send this id to the Zernio API, which
       // forwards it verbatim to the platform. The internal id made every such
@@ -381,7 +416,11 @@ export class ZernioAdapter implements Adapter<ZernioThreadId, ZernioRawMessage> 
             : ("file" as const),
         url: att.url,
       })),
-    });
+    };
+    // Early Chat 4.x exports Message only as an interface. A named runtime
+    // import would prevent the entire adapter from loading on those releases.
+    if (typeof ChatSDK.Message === "function") return new ChatSDK.Message(data);
+    return data as Message<ZernioRawMessage>;
   }
 
   // ─── Messaging ────────────────────────────────────────────────────────────
@@ -483,6 +522,9 @@ export class ZernioAdapter implements Adapter<ZernioThreadId, ZernioRawMessage> 
 
   private async sendTargetOf(thread: ZernioThreadId): Promise<{ target: ZernioSendTarget; recipientPlatform?: string }> {
     const { accountId, conversationId } = thread;
+    if (conversationId.startsWith("comment:")) {
+      throw new ValidationError("zernio", "Cannot reply to a comment with thread.post(). Use the Zernio comments API with the post and comment IDs.");
+    }
     if (ZERNIO_CONVERSATION_ID.test(conversationId)) return { target: { conversationId } };
     const platform = await this.accountPlatformOf(accountId);
     return { target: recipientTargetOf({ platform, accountId, recipient: conversationId }), recipientPlatform: platform };
@@ -646,17 +688,7 @@ export class ZernioAdapter implements Adapter<ZernioThreadId, ZernioRawMessage> 
 
   // ─── Fetching ─────────────────────────────────────────────────────────────
 
-  /**
-   * Normalize a REST `GET /messages` message into the webhook-shaped
-   * `ZernioRawMessage` that `parseMessage` expects.
-   *
-   * The REST list endpoint flattens the sender (`senderId`/`senderName`), names
-   * the body `message`, and uses `createdAt`; the webhook payload nests `sender`
-   * and uses `text`/`sentAt`. `parseMessage` was written against the webhook
-   * shape, so feeding it REST messages directly threw on `raw.sender.id`
-   * (GitHub issue #3). This bridges the two, tolerating EITHER shape so the
-   * adapter keeps working if the REST surface later converges on the webhook one.
-   */
+  /** REST and v2 webhooks share a flat resource. Message.raw keeps the legacy nested shape. */
   private restToRawMessage(m: ZernioRestMessage): ZernioRawMessage {
     // A REST message may already carry webhook-shaped fields; read them defensively.
     const webhookShape = m as Partial<ZernioRawMessage>;
@@ -676,7 +708,7 @@ export class ZernioAdapter implements Adapter<ZernioThreadId, ZernioRawMessage> 
         : [],
       sender: webhookShape.sender ?? {
         id: m.senderId ?? "",
-        name: m.senderName,
+        name: m.senderName ?? undefined,
         ...(m.senderPhoneNumber ? { phoneNumber: m.senderPhoneNumber } : {}),
       },
       sentAt: webhookShape.sentAt ?? m.sentAt ?? m.createdAt ?? new Date().toISOString(),

@@ -174,7 +174,7 @@ export interface ZernioCommentAuthor {
 /** Comment data from the comment.received webhook payload. */
 export interface ZernioWebhookComment {
   id: string;
-  postId: string;
+  postId: string | null;
   platformPostId: string;
   platform: string;
   text: string;
@@ -216,7 +216,7 @@ export interface ZernioCommentWebhookPayload {
   event: "comment.received";
   timestamp: string;
   comment: ZernioWebhookComment;
-  post: { id: string; platformPostId: string };
+  post: { id: string | null; platformPostId: string };
   account: { id: string; platform: string; username: string };
 }
 
@@ -396,7 +396,7 @@ export interface ZernioConversation {
 /**
  * A message as returned by the REST `GET /messages` LIST endpoint.
  *
- * IMPORTANT: this is a DIFFERENT shape from the webhook `ZernioRawMessage`.
+ * REST and v2 webhooks share this shape. It differs from the legacy `ZernioRawMessage`.
  * The REST endpoint flattens the sender (`senderId` / `senderName` instead of a
  * nested `sender` object), names the body `message` (not `text`), and uses
  * `createdAt` (not `sentAt`). The adapter normalizes this into `ZernioRawMessage`
@@ -408,13 +408,13 @@ export interface ZernioRestMessage {
   conversationId?: string;
   accountId?: string;
   platform?: string;
-  /** The message body. REST uses `message`; webhook uses `text`. */
+  /** The message body. REST and v2 webhooks use `message`. Legacy webhooks use `text`. */
   message?: string | null;
   senderId?: string;
-  senderName?: string;
+  senderName?: string | null;
   senderPhoneNumber?: string;
   direction: "incoming" | "outgoing";
-  /** REST uses `createdAt`; webhook uses `sentAt`. Both are ISO strings. */
+  /** V2 messages can carry both `createdAt` and `sentAt` as ISO strings. */
   createdAt?: string;
   sentAt?: string;
   attachments?: Array<{

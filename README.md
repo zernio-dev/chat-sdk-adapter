@@ -104,11 +104,9 @@ Connect the social accounts you want your bot to handle through the Zernio dashb
 
 ### 3. Configure a Webhook
 
-Create a webhook in your Zernio dashboard pointing to your bot's webhook endpoint:
+Create a [v2 webhook](https://docs.zernio.com/webhooks#v2-webhooks) with `POST /v2/webhooks`. Point it at `https://your-app.com/api/chat-webhook` and subscribe to `message.received`. Save the complete returned `secret`, including the `whsec_` prefix, as `ZERNIO_WEBHOOK_SECRET` on your server.
 
-- **URL**: `https://your-app.com/api/chat-webhook`
-- **Events**: Select `message.received` and `comment.received`. Add `reaction.received` if you handle reactions (routes to `bot.onReaction`).
-- **Secret**: Set a strong secret and pass it as `ZERNIO_WEBHOOK_SECRET`
+Add `reaction.received` for `bot.onReaction`. Subscribe to `comment.received` only if you handle comments separately. The adapter delivers them as messages on `comment:` threads, where `thread.post` cannot reply.
 
 ### 4. Enable the Inbox Addon
 
@@ -137,7 +135,7 @@ Thread IDs follow the format `zernio:{accountId}:{conversationId}`:
 
 - `accountId`: The Zernio social account ID (which platform account received the message)
 - `conversationId`: The Zernio conversation ID (the specific DM thread)
-- For comments: `zernio:{accountId}:comment:{postId}`
+- For comments, the thread is `zernio:{accountId}:comment:{postId}`. When the post has no Zernio ID, both webhook formats use `platformPostId` in its place.
 
 ```typescript
 import { ZernioAdapter } from "@zernio/chat-sdk-adapter";
@@ -274,12 +272,14 @@ await client.reply({ conversationId, replyTo: "wamid.HBg...", message: "Thanks, 
 
 ## Inbound Interactive Replies
 
-When a user taps a reply button, picks a list row, or submits a WhatsApp Flow, read the selection from `message.raw.metadata` in your direct message handler.
+Read WhatsApp selections from `message.raw.metadata` in your direct message handler. Template quick replies carry `buttonPayload`. Interactive buttons and list rows carry `interactiveId`.
 
 ```typescript
 bot.onDirectMessage(async (thread, message) => {
   const meta = (message.raw as any).metadata;
-  if (meta?.interactiveType === "button_reply" || meta?.interactiveType === "list_reply") {
+  if (meta?.buttonPayload) {
+    await thread.post(`You picked: ${meta.buttonPayload}`);
+  } else if (meta?.interactiveType === "button_reply" || meta?.interactiveType === "list_reply") {
     // The id you set when sending the button/row
     await thread.post(`You picked: ${meta.interactiveId}`);
   }
@@ -429,13 +429,16 @@ const sent = await client.sendMessage({
 
 ## Webhook Verification
 
-The adapter automatically verifies webhook signatures when `webhookSecret` is configured. You can also use the verification utility directly:
+Pass the original request to the adapter before parsing JSON. Set `webhookSecret` or `ZERNIO_WEBHOOK_SECRET` to enable verification. Without it, the adapter warns and skips verification.
 
-```typescript
-import { verifyWebhookSignature } from "@zernio/chat-sdk-adapter";
+- V2 deliveries use `webhook-id`, `webhook-timestamp` and `webhook-signature`. The adapter verifies the signed bytes and requires a timestamp within five minutes of the server clock.
+- Legacy deliveries still use `X-Zernio-Signature` or `X-Late-Signature`. Existing endpoints can keep their secrets.
 
-const isValid = verifyWebhookSignature(rawBody, signature, secret);
-```
+To verify a v2 signature separately, call `verifyStandardWebhookSignature(rawBody, request.headers, secret)`. For legacy signatures, use `verifyWebhookSignature(rawBody, signature, secret)`.
+
+The adapter uses Chat SDK state to suppress duplicate event IDs for 72 hours. Use shared persistent state across server instances. A v2 message keeps its platform ID in `message.id`, Zernio ID in `message.raw.id` and interactive replies in `message.raw.metadata`.
+
+For a signed, truncated message, the adapter checks up to three pages of 100 recent messages for the exact platform ID. If retrieval fails it returns 503 so Zernio can retry. Truncated comments and reactions lack the data needed for dispatch and return 400.
 
 ## Error Handling
 

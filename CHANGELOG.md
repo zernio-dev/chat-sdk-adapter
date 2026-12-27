@@ -1,5 +1,19 @@
 # Changelog
 
+## 1.1.0 (2026-12-27)
+
+### Added
+
+- Receive v2 message, comment and reaction webhooks with Standard Webhooks verification and a five-minute timestamp tolerance. Legacy Zernio and Late signatures still work.
+- Suppress duplicate deliveries through Chat SDK state and retrieve signed, truncated messages from conversation history.
+
+### Fixed
+
+- Native posts now use `zernio:{accountId}:comment:{platformPostId}` in both webhook formats. An empty or null Zernio post ID falls back to the platform ID. If neither ID is available, the comment still reaches its original legacy thread. State from a shared thread cannot be split automatically. Threads with a Zernio post ID keep their existing key.
+- Accept empty comment author IDs and reject `thread.post()` on comment threads before sending anything. Use the comments API to reply.
+- Support Chat 4.x releases that lack a runtime `Message` class or atomic state inserts.
+- Pass the adapter to Chat SDK so `onReaction` handlers receive both additions and removals.
+
 ## 1.0.1 (2026-12-11)
 
 ### Fixed
